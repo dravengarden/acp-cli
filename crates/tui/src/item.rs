@@ -1,0 +1,354 @@
+//! How an entry of the transcript looks.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acp_cli_core::model::{Item, Level, ToolCall, ToolContent, ToolKind, ToolStatus};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use similar::{ChangeTag, TextDiff};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use xai_grok_markdown::{MarkdownRenderView, StreamingMarkdownRenderer, adapt_color};
+
+use crate::rows::{Link, Row, wrap};
+use crate::theme::{Theme, color, syntax};
+
+/// Rows of output shown before it is opened.
+const OUTPUT: usize = 5;
+/// Rows of a diff shown before it is opened.
+const DIFF: usize = 30;
+/// Rows of one part of a tool call shown at most.
+const OPEN: usize = 2_000;
+/// Above this many bytes a file is shown without syntax colors.
+const COLORED: usize = 256 * 1024;
+
+/// What an entry looks like depends on this besides its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    pub width: usize,
+    pub open: bool,
+    /// It is the last entry and the server is working.
+    pub live: bool,
+}
+
+/// An entry that is ready to be drawn.
+#[derive(Default)]
+pub struct Rendered {
+    pub rows: Vec<Row>,
+    stream: Option<Stream>,
+}
+
+/// A message that still grows. Only its unfinished end is rendered again.
+struct Stream {
+    renderer: StreamingMarkdownRenderer,
+    /// Bytes of the message that the renderer has.
+    taken: usize,
+    /// Lines that no longer change, and the rows they take.
+    lines: usize,
+    rows: usize,
+}
+
+impl Rendered {
+    pub fn update(&mut self, item: &Item, look: Look, same_look: bool, theme: &Theme) {
+        if let Item::Assistant { text } = item
+            && look.live
+        {
+            if !same_look
+                || self.stream.as_ref().is_none_or(|s| s.taken > text.len() || !text.is_char_boundary(s.taken))
+            {
+                self.rows.clear();
+                self.stream = Some(Stream { renderer: renderer(look.width, theme), taken: 0, lines: 0, rows: 0 });
+            }
+            if let Some(stream) = &mut self.stream {
+                stream.grow(text, look.width, &mut self.rows);
+            }
+            return;
+        }
+        self.stream = None;
+        self.rows.clear();
+        match item {
+            Item::Assistant { text } => markdown(text, look.width, theme, &mut self.rows),
+            Item::User { text } => user(text, look.width, theme, &mut self.rows),
+            Item::Thought { text } => thought(text, look, theme, &mut self.rows),
+            Item::Tool(call) => tool(call, look, theme, &mut self.rows),
+            Item::Notice { level, text } => {
+                let (mark, style) = match level {
+                    Level::Info => ("· ", theme.dim),
+                    Level::Warning => ("! ", theme.warning),
+                    Level::Error => ("✗ ", theme.bad),
+                };
+                plain(text, look.width, style, (mark, "  "), style, &mut self.rows);
+            }
+        }
+    }
+}
+
+fn renderer(width: usize, theme: &Theme) -> StreamingMarkdownRenderer {
+    let mut renderer = StreamingMarkdownRenderer::new(theme.markdown, true);
+    renderer.set_max_table_width(Some(width.saturating_sub(2)));
+    renderer
+}
+
+impl Stream {
+    fn grow(&mut self, text: &str, width: usize, rows: &mut Vec<Row>) {
+        self.renderer.push_and_render(&text[self.taken..], Some(syntax()));
+        self.taken = text.len();
+        rows.truncate(self.rows);
+        let frozen = self.renderer.frozen_lines_count();
+        let view = self.renderer.view();
+        lines(&view, self.lines..frozen, width, rows);
+        (self.lines, self.rows) = (frozen, rows.len());
+        lines(&view, frozen..view.lines.len(), width, rows);
+        // Empty lines at the end come and go while it grows.
+        while rows.len() > self.rows && rows.last().is_some_and(|r| r.line.width() <= r.skip) {
+            rows.pop();
+        }
+    }
+}
+
+fn markdown(text: &str, width: usize, theme: &Theme, rows: &mut Vec<Row>) {
+    let mut renderer = renderer(width, theme);
+    renderer.push(text);
+    let view = renderer.finish(Some(syntax()));
+    lines(&view, 0..view.lines.len(), width, rows);
+    while rows.last().is_some_and(|r| r.line.width() <= r.skip) {
+        rows.pop();
+    }
+}
+
+fn lines(view: &MarkdownRenderView<'_>, range: std::ops::Range<usize>, width: usize, rows: &mut Vec<Row>) {
+    let mut next = view.hyperlinks.partition_point(|l| l.line_index < range.start);
+    for at in range {
+        let mut links: Vec<Link> = Vec::new();
+        while let Some(l) = view.hyperlinks.get(next).filter(|l| l.line_index == at) {
+            links.push((l.column_range.clone(), Arc::from(l.url.as_str())));
+            next += 1;
+        }
+        let from = rows.len();
+        wrap(&view.lines[at], &links, width.saturating_sub(2), rows);
+        for row in &mut rows[from..] {
+            row.prefix(Span::raw("  "));
+        }
+    }
+}
+
+/// Text as it is, with one mark before the first row and another before the others.
+fn plain(
+    text: &str,
+    width: usize,
+    style: Style,
+    marks: (&'static str, &'static str),
+    mark: Style,
+    rows: &mut Vec<Row>,
+) {
+    let from = rows.len();
+    for line in text.trim_end_matches('\n').split('\n') {
+        wrap(&Line::styled(line.to_owned(), style), &[], width.saturating_sub(2), rows);
+    }
+    for (n, row) in rows[from..].iter_mut().enumerate() {
+        row.prefix(Span::styled(if n == 0 { marks.0 } else { marks.1 }, mark));
+    }
+}
+
+fn user(text: &str, width: usize, theme: &Theme, rows: &mut Vec<Row>) {
+    plain(text, width, Style::new(), ("› ", "  "), theme.accent.add_modifier(Modifier::BOLD), rows);
+    for row in rows {
+        row.fill = theme.user;
+    }
+}
+
+fn thought(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
+    let style = theme.dim.add_modifier(Modifier::ITALIC);
+    let text = text.trim();
+    if look.open {
+        return plain(text, look.width, style, ("∴ ", "  "), theme.dim, rows);
+    }
+    // Rendering all of a long thought for a few rows would be waste.
+    let mut tail = text.len().saturating_sub(look.width * 12);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    if look.live {
+        plain(&text[tail..], look.width, style, ("∴ ", "  "), theme.dim, rows);
+        let hidden = rows.len().saturating_sub(3);
+        rows.drain(..hidden);
+        return;
+    }
+    let first = text.lines().next().unwrap_or_default().trim_matches(['*', '#', ' ']);
+    let more = first.len() < text.len();
+    plain(first, look.width, style, ("∴ ", "  "), theme.dim, rows);
+    if rows.len() > 1 || more {
+        rows.truncate(1);
+        let row = &mut rows[0];
+        shorten(&mut row.line, look.width.saturating_sub(2));
+        row.line.push_span(Span::styled(" …", theme.dim));
+    }
+}
+
+/// Cut a line at the end.
+pub(crate) fn shorten(line: &mut Line<'static>, width: usize) {
+    let mut left = width;
+    for at in 0..line.spans.len() {
+        let mut end = 0;
+        for g in line.spans[at].content.graphemes(true) {
+            if g.width() > left {
+                line.spans[at].content.to_mut().truncate(end);
+                line.spans.truncate(at + 1);
+                return;
+            }
+            left -= g.width();
+            end += g.len();
+        }
+    }
+}
+
+fn tool(call: &ToolCall, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
+    let (mark, style) = match call.status {
+        ToolStatus::Pending => ("○ ", theme.dim),
+        ToolStatus::Running => ("● ", theme.accent),
+        ToolStatus::Paused => ("◌ ", theme.warning),
+        ToolStatus::Done => ("● ", theme.good),
+        ToolStatus::Failed => ("✗ ", theme.bad),
+        ToolStatus::Cancelled => ("⊘ ", theme.dim),
+    };
+    let title = if call.title.is_empty() { "Tool call" } else { &call.title };
+    let title = if call.kind == ToolKind::Execute { format!("$ {title}") } else { title.to_owned() };
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    plain(&title, look.width, bold, (mark, "  "), style, rows);
+    if !look.open && rows.len() > 3 {
+        rows.truncate(3);
+        rows[2].line.push_span(Span::styled("…", theme.dim));
+    }
+    rows[0].spinner = call.status == ToolStatus::Running;
+
+    // What was read is rarely interesting, unlike what a command says or an edit changes.
+    let quiet =
+        matches!(call.kind, ToolKind::Read | ToolKind::Search | ToolKind::Fetch) && call.status != ToolStatus::Failed;
+    for content in &call.content {
+        match content {
+            ToolContent::Diff { path, old, new } => diff(path, old.as_deref().unwrap_or(""), new, look, theme, rows),
+            ToolContent::Text { text } if look.open => {
+                let from = rows.len();
+                markdown(text, look.width.saturating_sub(2), theme, rows);
+                rows[from..].iter_mut().for_each(|r| r.prefix(Span::raw("  ")));
+            }
+            ToolContent::Text { text } | ToolContent::Output { text } if quiet && !look.open => {
+                let count = text.lines().count();
+                if count > 0 {
+                    rows.push(note(&format!("{count} {}", if count == 1 { "line" } else { "lines" }), theme));
+                }
+            }
+            ToolContent::Text { text } | ToolContent::Output { text } => output(text, look, theme, rows),
+        }
+    }
+}
+
+fn note(text: &str, theme: &Theme) -> Row {
+    let mut row = Row::new(Span::styled(format!("    {text}"), theme.dim));
+    row.skip = row.line.width();
+    row
+}
+
+/// The end of an output, because that is where a command tells how it went.
+fn output(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
+    let text = text.trim_end();
+    if text.is_empty() {
+        return;
+    }
+    let limit = if look.open { OPEN } else { OUTPUT };
+    let mut last: Vec<&str> = text.rsplit('\n').take(limit).collect();
+    last.reverse();
+    let shown = last.iter().map(|l| l.len() + 1).sum::<usize>();
+    let hidden = if shown > text.len() { 0 } else { 1 + text[..text.len() - shown].matches('\n').count() };
+    if hidden > 0 {
+        rows.push(note(&format!("… {hidden} more lines"), theme));
+    }
+    let width = look.width.saturating_sub(4);
+    for line in last {
+        let from = rows.len();
+        // One line can be a whole file.
+        let end = line.char_indices().nth(if look.open { 20_000 } else { width * 2 }).map_or(line.len(), |(at, _)| at);
+        let mut shown = Line::styled(line[..end].to_owned(), theme.dim);
+        if end < line.len() {
+            shown.push_span("…");
+        }
+        wrap(&shown, &[], width, rows);
+        rows[from..].iter_mut().for_each(|r| r.prefix(Span::raw("    ")));
+    }
+}
+
+fn diff(path: &str, old: &str, new: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
+    let diff = TextDiff::configure().timeout(Duration::from_millis(100)).diff_lines(old, new);
+    let groups = diff.grouped_ops(3);
+    let (mut added, mut removed) = (0, 0);
+    for change in groups.iter().flatten().flat_map(|op| diff.iter_changes(op)) {
+        match change.tag() {
+            ChangeTag::Insert => added += 1,
+            ChangeTag::Delete => removed += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    rows.push(Row::new(Line::from(vec![
+        Span::raw("    "),
+        Span::styled(path.to_owned(), theme.dim),
+        Span::styled(format!(" +{added}"), theme.good),
+        Span::styled(format!(" -{removed}"), theme.bad),
+    ])));
+    let (old_colors, new_colors) = (highlight(path, old), highlight(path, new));
+    let digits = old.lines().count().max(new.lines().count()).max(1).ilog10() as usize + 1;
+    let limit = if look.open { OPEN } else { DIFF };
+    let first = rows.len();
+    'all: for (n, group) in groups.iter().enumerate() {
+        if n > 0 {
+            rows.push(note("⋮", theme));
+        }
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            if rows.len() - first >= limit {
+                rows.push(note("… more changes", theme));
+                break 'all;
+            }
+            let (sign, fill, style, at, colors) = match change.tag() {
+                ChangeTag::Insert => ('+', theme.added, theme.good, change.new_index(), &new_colors),
+                ChangeTag::Delete => ('-', theme.removed, theme.bad, change.old_index(), &old_colors),
+                ChangeTag::Equal => (' ', Style::new(), theme.dim, change.new_index(), &new_colors),
+            };
+            let at = at.unwrap_or_default();
+            let line = colors
+                .get(at)
+                .cloned()
+                .unwrap_or_else(|| Line::from(change.value().trim_end_matches(['\r', '\n']).to_owned()));
+            let mut mark = String::from("    ");
+            let _ = write!(mark, "{:>digits$} {sign} ", at + 1);
+            let blank = " ".repeat(mark.len());
+            let from = rows.len();
+            wrap(&line, &[], look.width.saturating_sub(mark.len()), rows);
+            for (n, row) in rows[from..].iter_mut().enumerate() {
+                row.prefix(Span::styled(if n == 0 { mark.clone() } else { blank.clone() }, style));
+                row.fill = fill;
+            }
+        }
+    }
+}
+
+/// The lines of a file in the colors of its language. Empty if that is unknown.
+fn highlight(path: &str, text: &str) -> Vec<Line<'static>> {
+    if text.len() > COLORED {
+        return Vec::new();
+    }
+    let syntax = syntax();
+    let Some(mut highlighter) = syntax.highlight_lines_by_file_path(Path::new(path)) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let Ok(parts) = highlighter.highlight_line(line, &syntax.syntax_set) else { return Vec::new() };
+        let spans = parts.into_iter().map(|(style, text)| {
+            let fg = adapt_color(anstyle::RgbColor(style.foreground.r, style.foreground.g, style.foreground.b).into());
+            let style = fg.map_or_else(Style::new, |c| Style::new().fg(color(c)));
+            Span::styled(text.trim_end_matches(['\r', '\n']).to_owned(), style)
+        });
+        lines.push(spans.collect());
+    }
+    lines
+}

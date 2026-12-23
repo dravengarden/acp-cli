@@ -20,11 +20,12 @@ xai-ratatui-textarea = { path = "vendor/textarea" }
 anstyle = "1.0"
 anstyle-lossy = "1.1.4"
 anstyle-syntect = "1.0.4"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 html-escape = "0.2"
+ignore = "0.4"
 linkify = "0.10"
 portable-pty = "0.9"
 pretty_assertions = "1"
@@ -39,6 +40,7 @@ strum = { version = "0.28", features = ["derive"] }
 supports-color = "3.0"
 syntect = { version = "5.3", default-features = false, features = ["default-onig"] }
 tempfile = "3"
+terminal-colorsaurus = "1"
 textwrap = "0.16"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }

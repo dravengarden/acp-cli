@@ -9,6 +9,14 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+acp-cli-core = { workspace = true, features = ["demo"] }
+acp-cli-tui = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+portable-pty = { workspace = true }
+vt100 = { workspace = true }
 
 [lints]
 workspace = true

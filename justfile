@@ -30,7 +30,7 @@ build:
 
 # Speed and memory with a long session. Run it on a quiet machine.
 bench: build
-    cargo test --locked --release -p acp-cli --test performance -- --ignored --nocapture
+    cargo test --locked --release -p acp-cli --test program -- --ignored --nocapture
 
 build-cached:
     RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0 cargo build --locked --release -p acp-cli
