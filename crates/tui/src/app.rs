@@ -154,7 +154,8 @@ impl App {
             _ => "",
         };
         let name = session.and_then(|s| s.title.as_deref()).filter(|t| !t.is_empty()).unwrap_or("acp-cli");
-        format!("{mark}{name}")
+        let server = self.client.server();
+        if server.is_empty() { format!("{mark}{name}") } else { format!("{mark}{name} · {server}") }
     }
 
     /// When it must be drawn again even if nothing happens.

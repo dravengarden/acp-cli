@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use xai_grok_markdown::{MarkdownRenderView, StreamingMarkdownRenderer, adapt_color};
+use xai_grok_markdown::{MarkdownRenderView, StreamingMarkdownRenderer, adapt_color, polarity_safe_syntax};
 
 use crate::rows::{Link, Row, wrap};
 use crate::theme::{Theme, color, syntax};
@@ -205,6 +205,16 @@ pub(crate) fn shorten(line: &mut Line<'static>, width: usize) {
     }
 }
 
+/// What was read is rarely interesting, unlike what a command says or an edit changes.
+fn is_quiet(call: &ToolCall) -> bool {
+    matches!(call.kind, ToolKind::Read | ToolKind::Search | ToolKind::Fetch) && call.status != ToolStatus::Failed
+}
+
+/// Whether an entry takes only a line or two, so that several can stand together.
+pub(crate) fn is_brief(item: &Item) -> bool {
+    matches!(item, Item::Tool(call) if call.content.is_empty() || is_quiet(call))
+}
+
 fn tool(call: &ToolCall, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     let (mark, style) = match call.status {
         ToolStatus::Pending => ("○ ", theme.dim),
@@ -224,9 +234,7 @@ fn tool(call: &ToolCall, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     }
     rows[0].spinner = call.status == ToolStatus::Running;
 
-    // What was read is rarely interesting, unlike what a command says or an edit changes.
-    let quiet =
-        matches!(call.kind, ToolKind::Read | ToolKind::Search | ToolKind::Fetch) && call.status != ToolStatus::Failed;
+    let quiet = is_quiet(call);
     for content in &call.content {
         match content {
             ToolContent::Diff { path, old, new } => diff(path, old.as_deref().unwrap_or(""), new, look, theme, rows),
@@ -297,7 +305,7 @@ fn diff(path: &str, old: &str, new: &str, look: Look, theme: &Theme, rows: &mut 
         Span::styled(format!(" +{added}"), theme.good),
         Span::styled(format!(" -{removed}"), theme.bad),
     ])));
-    let (old_colors, new_colors) = (highlight(path, old), highlight(path, new));
+    let (old_colors, new_colors) = (highlight(path, old, theme), highlight(path, new, theme));
     let digits = old.lines().count().max(new.lines().count()).max(1).ilog10() as usize + 1;
     let limit = if look.open { OPEN } else { DIFF };
     let first = rows.len();
@@ -334,7 +342,7 @@ fn diff(path: &str, old: &str, new: &str, look: Look, theme: &Theme, rows: &mut 
 }
 
 /// The lines of a file in the colors of its language. Empty if that is unknown.
-fn highlight(path: &str, text: &str) -> Vec<Line<'static>> {
+fn highlight(path: &str, text: &str, theme: &Theme) -> Vec<Line<'static>> {
     if text.len() > COLORED {
         return Vec::new();
     }
@@ -344,7 +352,12 @@ fn highlight(path: &str, text: &str) -> Vec<Line<'static>> {
     for line in text.split_inclusive('\n') {
         let Ok(parts) = highlighter.highlight_line(line, &syntax.syntax_set) else { return Vec::new() };
         let spans = parts.into_iter().map(|(style, text)| {
-            let fg = adapt_color(anstyle::RgbColor(style.foreground.r, style.foreground.g, style.foreground.b).into());
+            let c = style.foreground;
+            // Comments are too dark to be read on a tint.
+            if !polarity_safe_syntax() && c.r.max(c.g).max(c.b) < 0xa0 {
+                return Span::styled(text.trim_end_matches(['\r', '\n']).to_owned(), theme.dim);
+            }
+            let fg = adapt_color(anstyle::RgbColor(c.r, c.g, c.b).into());
             let style = fg.map_or_else(Style::new, |c| Style::new().fg(color(c)));
             Span::styled(text.trim_end_matches(['\r', '\n']).to_owned(), style)
         });

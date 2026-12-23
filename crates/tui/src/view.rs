@@ -13,7 +13,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
-use crate::item::{Look, Rendered};
+use crate::item::{Look, Rendered, is_brief};
 use crate::theme::Theme;
 
 /// Entries that stay rendered away from the screen.
@@ -53,6 +53,8 @@ struct Selection {
 
 struct Shown {
     revision: u64,
+    /// The revision of the entry above, which decides about the gap.
+    above: u64,
     look: Look,
     /// An empty line before it.
     gap: bool,
@@ -129,6 +131,7 @@ impl View {
         let look = Look { width: usize::from(self.area.width), open, live: last && content.busy };
         let shown = self.cache.entry(at).or_insert_with(|| Shown {
             revision: 0,
+            above: 0,
             look,
             gap: false,
             content: Rendered::default(),
@@ -136,10 +139,14 @@ impl View {
         if (shown.revision, shown.look) != (revision, look) {
             if let Some(item) = t.get(at) {
                 shown.content.update(&item, look, shown.look == look, content.theme);
-                let tool = matches!(*item, Item::Tool(_));
-                shown.gap = at > 0 && !(tool && matches!(t.get(at - 1).as_deref(), Some(Item::Tool(_))));
             }
             (shown.revision, shown.look) = (revision, look);
+        }
+        let above = at.checked_sub(1).and_then(|at| t.revision(at)).unwrap_or_default();
+        if shown.above != above {
+            let tool = matches!(t.get(at).as_deref(), Some(Item::Tool(_)));
+            shown.gap = !(tool && t.get(at - 1).is_some_and(|item| is_brief(&item)));
+            shown.above = above;
         }
         shown
     }

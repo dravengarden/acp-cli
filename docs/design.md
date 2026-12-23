@@ -1,6 +1,6 @@
 # acp-cli: design
 
-Status: stage 1 is in progress. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
+Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stage 2 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
 
 ## 1. Goal
 
@@ -172,6 +172,12 @@ Performance gates, measured with 10,000 transcript items and one session streami
 - idle CPU near zero, no redraw without a change;
 - a byte limit for the transcript in memory; older content is written to a temporary private file and read when needed. The
   gate includes large tool output and repeated replay.
+
+`just bench` checks them. On Hawk under load: 10,000 entries open in 40 ms, key to screen is 1 to 3 ms at p95 while an answer
+streams, an idle session draws nothing, and memory stays at 20 MiB. The same measurement for Codex and Grok Build is open.
+
+Not there yet: `--inline`, image paste, Vim keys, remappable keys, the full-screen viewer, colors in command output, a history
+of prompts that outlives the process, and clickable links (a click copies the address).
 
 Features that belong to one vendor's service (voice, pets, marketplace, billing) are out. So are things only an agent can do,
 unless it offers them through ACP.

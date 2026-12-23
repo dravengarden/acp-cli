@@ -10,6 +10,9 @@ Status: stage 1. The session view works against a built-in demo server; real ser
 nix develop -c cargo run --release -- demo
 ```
 
+Type anything to see a turn. `/long` streams a long answer, `/drop` loses the connection, `--history 10000` starts with a long
+session, and `?` shows the keys.
+
 ## Layout
 
 | Path | Content |
