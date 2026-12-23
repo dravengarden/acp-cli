@@ -1,0 +1,24 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+# Unmaintained without a known vulnerability. Never add a vulnerability. Remove both when syntect replaces them.
+ignore = [
+  { id = "RUSTSEC-2025-0141", reason = "bincode reads syntect's own bundled syntax files" },
+  { id = "RUSTSEC-2024-0320", reason = "yaml-rust reads our bundled Swift syntax while the crate is built" },
+]
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib", "ISC"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [{ crate = "syn@2", reason = "macros, only at compile time" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

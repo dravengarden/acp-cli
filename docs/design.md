@@ -1,0 +1,274 @@
+# acp-cli: design
+
+Status: stage 1 is in progress. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
+
+## 1. Goal
+
+A Rust terminal client for the Agent Client Protocol (ACP). It remembers the ACP servers the user has connected to, local
+or remote, and connects to the one the user picks. Its interactive experience is at least as good as the Codex and Grok Build TUIs.
+
+Requirements from the owner:
+
+1. The name is `acp-cli`.
+2. ACP v2 only. Experimental protocol features are allowed.
+3. It works as a standalone binary and as a library. Matrix will later use the library for its own complete CLI and TUI.
+4. The experience at least matches Codex and Grok Build.
+5. It remembers servers the user has logged in or connected to, and offers a good TUI to pick one. One process talks to one
+   server. Working on several at once is left to terminal tabs, windows or tmux.
+6. Skymote serves ACP v2 and is the first remote server.
+7. Authentication is designed, not improvised.
+
+Non-goals for the first release: several live servers or sessions in one process, a cross-server dashboard, ACP v1, a background daemon, a plugin system, a graphical app, and Windows.
+
+## 2. Facts this design relies on
+
+Checked on 2026-12-23:
+
+- ACP v2 is in Preview since 2026-11-20. It is ready to build on and not frozen.
+- The official Rust SDK `agent-client-protocol` 5.10.0 offers v2 behind `unstable_protocol_v2`. Its v2 API may change in a
+  minor release. `agent-client-protocol-http` 5.10.0 has a client for Streamable HTTP and WebSocket.
+- The remote transport is an unfinished RFD, not part of the specification. Its text says Active, the site lists it as Draft. Clients must support both Streamable
+  HTTP and WebSocket. A server may support WebSocket only. The transport does not replay messages missed while
+  disconnected; `session/resume` with replay is the only way to catch up.
+- The RFD treats authentication as orthogonal: HTTP headers, query parameters or WebSocket subprotocols.
+- Codex and Grok Build both build their TUI on ratatui. Each TUI is more than 500,000 lines including tests and is tied to
+  its own runtime, so neither can be forked cheaply. Grok Build is Apache-2.0 and has separate crates for its text area,
+  inline viewport and Markdown, on ratatui 0.29.
+- Skymote is a TypeScript Worker with one Durable Object per session and a directory object per user. It has one owner and
+  one static bearer token. Its event sockets hibernate. Its only sandbox today is an in-memory toy.
+
+## 3. Structure
+
+| Crate | Responsibility | Must not depend on |
+| --- | --- | --- |
+| `acp-cli-core` | Domain model, reducer, `Backend` trait, saved servers, connection state | ACP types, ratatui |
+| `acp-cli-acp` | ACP v2 backend: stdio, WebSocket, authentication | ratatui |
+| `acp-cli-tui` | Widgets, screens, key map, themes | ACP types |
+| `acp-cli` | Binary: configuration, TUI start, headless commands | |
+
+Rules:
+
+- State changes only through `reduce(state, event)`. The UI renders a state and emits intents. This makes the UI testable
+  without a server and replayable from a recorded event log.
+- `Backend` describes what a server can do through capabilities. The UI hides or disables what is missing. A fake backend
+  exists from the first commit, so ACP types cannot leak into the core.
+- The TUI does not own the process. A host passes a terminal area and events, and gets intents back. The binary is one host;
+  Matrix is another. The host can add screens, panels, commands, key bindings and themes.
+- Matrix implements `Backend` in its own repository on its native protocol. Queues, drafts, reviews and machines are Matrix
+  panels, not ACP extensions.
+- One connection and one visible root session are a rule of the binary, not of the core. A host can create several
+  independent session states. Every event, intent and pending question carries its backend, connection generation, session
+  and request, so that late events and child sessions cannot reach the wrong state.
+- The library API makes no stability promise until Matrix uses it.
+
+## 4. Servers
+
+### 4.1 Model
+
+- **Server**: a saved profile, either a command (stdio) or a `wss` URL, with a name.
+- A process has one connection to one server, and shows one session of it at a time.
+- A saved server remembers its last use, the account label it reported, and whether a credential is stored. This is a hint
+  for the picker. Only a connection proves that a login still works.
+
+```toml
+default_server = "skymote"
+
+[servers.skymote]
+url = "wss://skymote.example/acp"
+auth = "bearer"              # the secret is in the credential store, never here
+
+[servers.codex]
+command = ["codex-acp"]
+```
+
+There is no project configuration in the first release. Opening a repository must not select a server, run a program or send
+a credential.
+
+Several processes share these files:
+
+- Configuration written by the user and data written by the picker (last use, account label) are separate files.
+- Every change takes a cross-process lock, reads the file again, applies only its own change, and replaces the file.
+- Login, refresh, logout and removal of one server share a second lock. Inside it, the stored credential is read again; if
+  its generation changed, the new one is used. A late refresh cannot undo a logout.
+- If a refresh may have succeeded without being saved, the old token is not tried again. The user logs in.
+
+### 4.2 Connection
+
+`connecting → needs_login | ready → reconnecting → …`, plus `incompatible` (no ACP v2) and `failed`.
+
+- A remote connection reconnects with exponential backoff and jitter. A rejected credential goes to `needs_login` and is not
+  retried. A crashed stdio agent is restarted only on request.
+- After a reconnect the client initializes again and resumes the open session with its original working directory and full
+  replay. It builds the replay beside the old view and swaps only after `replay_complete`, a current state and a success
+  response. A truncated replay is discarded. An unknown session is reported as gone.
+- The prompt text, its session and its `idempotencyKey` are saved before the first attempt. If the response is lost, the UI
+  shows "delivery unknown" and offers to send again with the same key. It resends by itself only to a server that states that
+  it keeps keys, because the protocol does not let a client find out.
+- While disconnected, the session stays readable and is marked stale. Sending is disabled, and the draft is kept.
+- Quitting closes a stdio agent's input and ends it after a grace period. If it is working, the UI says so first. For a
+  remote server, quitting only disconnects. Skymote then continues the work; other servers may cancel it, and the UI does not
+  promise otherwise.
+- Changing the session with `/resume` disconnects and connects again, so that no hidden session stays active and running
+  work is not cancelled by a close.
+
+### 4.3 Experience
+
+`acp-cli` opens the default server. Without one, or with `/servers`, it shows the picker, most recent first:
+
+```
+ Connect to
+
+ ▌ skymote    wss://skymote.example        draven        2m ago
+   codex      codex-acp                    local         1h ago
+   claude     claude-agent-acp             login needed  3d ago
+
+   + Add server
+
+ Enter connect · a add · e edit · l log in/out · d default · x remove · type to filter
+```
+
+- The picker itself contacts and starts nothing. Only the default server or a picked one is opened.
+- After connecting: log in if needed, then a new session, with `/resume` to pick an earlier one from this server.
+- Choosing another server from `/servers` closes this connection first, with a warning if that stops local work.
+- "Test" in the edit form reports each step: reachability, TLS, authentication, protocol version, capabilities.
+- The first start opens "add server" and offers agents found on `PATH`. It runs none before the user chooses.
+- The status line always shows the server. It is also in the terminal title, together with the session title and state, so
+  that tabs are easy to tell apart. A bell or notification reports a finished turn or a pending question.
+
+### 4.4 Command line
+
+```bash
+acp-cli                                 # default server, or the picker
+acp-cli skymote                         # this server
+acp-cli skymote --resume [<session>]    # an earlier session
+acp-cli servers list|add|test|login|logout|remove
+acp-cli sessions list -s skymote
+acp-cli run -s skymote "fix the tests"  # headless; --json prints NDJSON
+```
+
+Headless runs refuse permission requests by default. A flag can allow them.
+
+## 5. Experience baseline
+
+"At least Codex and Grok Build" is checked against a list, on the same machine, in a PTY harness.
+
+| Area | Required |
+| --- | --- |
+| Screen | Full screen by default; `--inline` keeps native scrollback |
+| Streaming | Markdown and code render while they stream, without flicker or jumps; reading position holds while output arrives |
+| Composer | Multi-line, undo, history, external editor, large paste as a chip, image paste, `@` files, `/` commands, draft stash, optional Vim keys |
+| Turns | Queue while busy, cancel, steer if the server can, visible background work |
+| Tools | Collapsible calls, live output, diffs with syntax colors, full-screen viewer |
+| Decisions | Permission and question cards answerable by one key; full arguments can be shown |
+| Sessions | List, resume, rename, delete, search; fork and rewind if the server can |
+| Settings | Model, mode and effort pickers from the server's config options |
+| Subagents | Child sessions with state, and a view of their own |
+| Terminal | tmux, SSH, OSC 52 copy, mouse selection, light and dark themes, CJK width and IME, resize, no color |
+| Help | Command palette, context-dependent key hints, remappable keys |
+
+Performance gates, measured with 10,000 transcript items and one session streaming:
+
+- key press to paint: p95 at most 16 ms, and not worse than Codex or Grok Build on the same recording;
+- idle CPU near zero, no redraw without a change;
+- a byte limit for the transcript in memory; older content is written to a temporary private file and read when needed. The
+  gate includes large tool output and repeated replay.
+
+Features that belong to one vendor's service (voice, pets, marketplace, billing) are out. So are things only an agent can do,
+unless it offers them through ACP.
+
+The UI is our own code on ratatui 0.30. We port single Grok Build crates where that is cheaper than writing them, keep their
+notices, and own the copies. OpenTUI for Rust was considered: it is promising, but young, and needs a native library, which
+every host including Matrix would have to link.
+
+## 6. Protocol
+
+- Remote connections use WebSocket only at first, although the RFD asks clients for both transports. The Rust SDK's HTTP
+  client does not enable HTTP/2 or cookies in a normal build and does not open streams for child sessions. Streamable HTTP
+  follows when a server needs it and these gaps are closed. An `https` URL is refused until then.
+- Offer version 2 only. A server that answers with version 1 becomes `incompatible` with a clear message.
+- Pin exact SDK versions. Enable unstable features one by one, each behind its capability.
+- Unknown updates and enum values are kept and shown generically, never fatal.
+- Agent text is untrusted: strip control sequences, reveal bidirectional and zero-width characters in commands and paths,
+  show link targets, and fetch nothing without a user action.
+
+## 7. Authentication
+
+Two separate layers:
+
+1. **Client to server** (remote only), before ACP starts. `Authorization: Bearer` on the upgrade or the HTTP request. The
+   server rejects with 401 before it creates any state.
+2. **Agent to its provider**, inside ACP: `auth/status`, `auth/login` and `auth/logout`, each only if offered. The `terminal`
+   method is supported only for a local stdio agent in an interactive terminal; it runs the same program again and is never
+   sent to `auth/login`. A login URL is shown in full and opened only after consent.
+
+Client rules:
+
+- A credential is bound to one server profile and its exact origin. It is never sent after a redirect to another origin.
+- `wss` only, except on loopback. Secrets never appear in a URL, an argument, a log or an error.
+- Storage: macOS Keychain; otherwise a `0600` file in a `0700` directory. An environment variable or a command can supply it.
+- Errors from the HTTP layer keep the status and drop the body and headers, because the SDK puts the response body into its
+  error text.
+- The library asks a `CredentialProvider`, so Matrix can supply its own identity.
+
+Skymote, stage A: the existing owner token.
+
+Skymote, stage B: `acp-cli servers login skymote`.
+
+1. The CLI creates a key pair and starts a short-lived, single-use pairing with its public key.
+2. The browser opens Skymote, which signs the owner in as a Cardea v4 application (PAR, state, nonce, PKCE).
+3. The owner sees the device name and a matching code, and approves this device. The code is only for comparison.
+4. Only the CLI that holds the private key can collect the credential: a short-lived access token and a rotating refresh
+   token. Skymote stores hashes.
+
+A connection is bound to its device, the device's generation and the token's expiry. Skymote checks them when it wakes and for
+each request. Revoking a device closes its sockets and stops its updates. When stage B is live, the owner token is removed, so
+it cannot bypass revocation. Stage B is an access control change and needs separate approval before it is deployed.
+
+## 8. Skymote server
+
+- New route `/acp`, WebSocket only. The Worker authenticates, then hands the socket to a **Connection** Durable Object, one
+  per socket.
+- The TypeScript SDK keeps connection state in memory, so it cannot survive hibernation. Skymote uses the SDK's schema types
+  and its own small dispatcher. It stores the negotiated state, the identity, active sessions and pending requests.
+- A subscription lives as long as its socket, also while both objects sleep. It is removed when the socket closes or when a
+  delivery finds the connection gone. There is no expiry timer.
+- Several clients may be live on one session. The Session object puts prompts in order and sends updates to all of them.
+  Cancel and close stop the shared work, and the UI says so.
+
+What the current code lacks:
+
+| ACP v2 | Work in Skymote |
+| --- | --- |
+| `session/new` | Create without a prompt. Schedule an early expiry at once; the first inserted prompt changes it to the normal one |
+| Working directory | A virtual workspace: `/` is the default. Store the path per session, use it, filter by it, refuse others |
+| `session/prompt` | Answer only after the message is inserted, with its message ID. `submit` returns earlier, so the insertion must be observed |
+| `idempotencyKey` | A lookup before the quota check, for the whole key (REST cuts at 100 characters), kept as long as the message; concurrent retries share one outcome |
+| Prompt content | Accept `text` and `resource_link`, keep links for replay, never fetch them, refuse other blocks |
+| `session/resume` | Subscribe and take the history's end in one step, replay in order up to it, then send what was held back |
+| Messages and tools | Stable IDs from Pi's records. The final entry updates the same message as `partial`; a result belongs to its call |
+| State | Send `running`. Tell user cancel, used-up quota, failure and normal end apart. Cancel also drops held prompts |
+| `session/close`, `session/delete` | One closing path across all connections: stop work, answer pending requests, send the final state, then delete |
+| `session/list`, `session/set_title` | RFC 3339 times, cursor errors, return the title as stored |
+| Pin | No ACP equivalent. A Skymote extension method, offered as a capability |
+
+The REST routes and the current script are removed only when `acp-cli` covers them, including pin and unpin.
+
+## 9. Stages
+
+| Stage | Content | Done when |
+| --- | --- | --- |
+| 1 | Core, fake backend, session view, composer | Performance gates pass; recorded sessions replay identically; CJK, resize, tmux and SSH checks pass |
+| 2 | ACP v2 over stdio, saved servers and picker, permissions, elicitation | Two different real agents work, and two processes change configuration and credentials at once without losing a change |
+| 3 | WebSocket; Skymote `/acp` with the owner token | A dropped connection never doubles a prompt, and an uncertain one is shown; replay across a page border loses nothing; updates arrive after both objects slept |
+| 4 | Remaining baseline, headless commands | Every row of section 5 is checked against Codex and Grok Build |
+| 5 | Skymote stage B login | Separate security review; a revoked device is refused |
+| 6 | Matrix backend, in the Matrix repository | Matrix uses the library without a change to ACP code |
+
+## 10. Still to prove
+
+First step of stage 3, before the rest of it is built:
+
+1. Pi Durable can report which inserted message belongs to which submission, also for a held prompt and after a restart. If
+   not, Skymote has to hold prompts itself and submit them one at a time.
+2. How long Pi Durable remembers an `operationId`.
+3. A Connection object that sleeps still receives and forwards an update.

@@ -1,0 +1,30 @@
+[package]
+name = "acp-cli-core"
+description = "Domain model, reducer and backend interface of acp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+# A scripted server for demos and tests.
+demo = ["tokio/time", "tokio/rt", "tokio/macros"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "demo"
+required-features = ["demo"]

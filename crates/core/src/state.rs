@@ -1,0 +1,451 @@
+//! The state of one connection and its open session.
+
+use std::collections::HashMap;
+
+use crate::event::{Action, Envelope, Event, Request, ToolPatch};
+use crate::model::{
+    Activity, Answer, Capabilities, Command, Item, ItemId, Link, PlanStep, Question, QuestionId, Role, SessionId,
+    Setting, Stop, SubmissionId, ToolCall, ToolContent, Usage,
+};
+use crate::text::{clean, reveal};
+use crate::transcript::Transcript;
+
+#[derive(Debug)]
+pub struct Session {
+    pub id: SessionId,
+    pub parent: Option<SessionId>,
+    pub title: Option<String>,
+    pub cwd: String,
+    pub transcript: Transcript,
+    pub activity: Activity,
+    pub questions: Vec<Question>,
+    pub settings: Vec<Setting>,
+    pub commands: Vec<Command>,
+    pub plan: Vec<PlanStep>,
+    pub usage: Option<Usage>,
+}
+
+impl Session {
+    fn new(id: SessionId, parent: Option<SessionId>, title: Option<String>, cwd: String) -> Self {
+        Self {
+            id,
+            parent,
+            title,
+            cwd,
+            transcript: Transcript::default(),
+            activity: Activity::Unknown,
+            questions: Vec::new(),
+            settings: Vec::new(),
+            commands: Vec::new(),
+            plan: Vec::new(),
+            usage: None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self.activity, Activity::Running | Activity::Waiting)
+    }
+}
+
+/// A prompt that is not known to be in the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub submission: SubmissionId,
+    pub text: String,
+    pub delivery: Delivery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// Sent, or held by the server until it can take it.
+    Sent,
+    /// Sent, and its message is already visible, but the answer is still missing.
+    Visible,
+    /// The connection was lost before the answer. The prompt may have run.
+    Unknown,
+    /// It is certainly not in the conversation.
+    Refused(String),
+}
+
+/// Something worth telling a user who looks elsewhere. History never causes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Finished,
+    Asked,
+}
+
+/// One connection and the session that is open on it, with its children.
+#[derive(Debug, Default)]
+pub struct Client {
+    generation: u64,
+    link: Link,
+    server: String,
+    capabilities: Capabilities,
+    root: Option<Session>,
+    children: Vec<Session>,
+    /// History that is being received. It replaces the view only when it is complete.
+    replays: HashMap<SessionId, Session>,
+    outbox: Vec<Outgoing>,
+}
+
+impl Client {
+    #[must_use]
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    #[must_use]
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    #[must_use]
+    pub fn session(&self) -> Option<&Session> {
+        self.root.as_ref()
+    }
+
+    #[must_use]
+    pub fn children(&self) -> &[Session] {
+        &self.children
+    }
+
+    #[must_use]
+    pub fn outbox(&self) -> &[Outgoing] {
+        &self.outbox
+    }
+
+    /// The first question that waits, with the session that asks it.
+    #[must_use]
+    pub fn question(&self) -> Option<(&Session, &Question)> {
+        self.root.iter().chain(&self.children).find_map(|s| s.questions.first().map(|q| (s, q)))
+    }
+
+    /// Whether requests can be sent now.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.link == Link::Ready && self.root.as_ref().is_some_and(|s| !self.replays.contains_key(&s.id))
+    }
+
+    /// Take in an event.
+    pub fn apply(&mut self, envelope: Envelope) -> Option<Signal> {
+        let Envelope { generation, session, event } = envelope;
+        if generation < self.generation {
+            return None;
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.lost();
+        }
+        match (session, event) {
+            (None, Event::Link { link }) => {
+                if link != Link::Ready {
+                    self.lost();
+                }
+                self.link = link;
+            }
+            (None, Event::Hello { server, capabilities }) => {
+                self.server = one_line(&server);
+                self.capabilities = capabilities;
+            }
+            (Some(id), Event::Opened { title, cwd, parent }) => self.open(id, title, &cwd, parent),
+            (Some(id), Event::ReplayStarted) => {
+                if let Some(s) = self.find(&id) {
+                    let mut fresh = Session::new(id.clone(), s.parent.clone(), s.title.clone(), s.cwd.clone());
+                    fresh.settings.clone_from(&s.settings);
+                    fresh.commands.clone_from(&s.commands);
+                    self.replays.insert(id, fresh);
+                }
+            }
+            (Some(id), Event::ReplayFinished) => {
+                if let Some(fresh) = self.replays.remove(&id)
+                    && let Some(s) = self.find(&id)
+                {
+                    *s = fresh;
+                }
+            }
+            (Some(id), Event::ReplayAborted) => {
+                self.replays.remove(&id);
+            }
+            (Some(_), Event::PromptInserted { submission, .. }) => self.outbox.retain(|o| o.submission != submission),
+            (Some(_), Event::PromptRefused { submission, reason }) => {
+                if let Some(o) = self.outbox.iter_mut().find(|o| o.submission == submission) {
+                    o.delivery = Delivery::Refused(one_line(&reason));
+                }
+            }
+            (Some(id), event) => {
+                if let Some(s) = self.replays.get_mut(&id) {
+                    update(s, event);
+                    return None;
+                }
+                if self.root.as_ref().is_some_and(|s| s.id == id)
+                    && let Event::TextReplaced { role: Role::User, text, .. }
+                    | Event::TextAppended { role: Role::User, text, .. } = &event
+                    && let Some(o) = self.outbox.iter_mut().find(|o| o.delivery == Delivery::Sent && o.text == *text)
+                {
+                    // Only hides our own copy of the text. The answer decides whether it was this prompt.
+                    o.delivery = Delivery::Visible;
+                }
+                let is_root = self.root.as_ref().is_some_and(|s| s.id == id);
+                let s = self.find(&id)?;
+                let was_busy = s.is_busy();
+                let asked = matches!(event, Event::Asked { .. });
+                update(s, event);
+                return match s.activity {
+                    _ if asked => Some(Signal::Asked),
+                    Activity::Idle { .. } if was_busy && is_root => Some(Signal::Finished),
+                    _ => None,
+                };
+            }
+            // An event that lacks its session, or names one it cannot have.
+            (None, _) => {}
+        }
+        None
+    }
+
+    fn open(&mut self, id: SessionId, title: Option<String>, cwd: &str, parent: Option<SessionId>) {
+        let (title, cwd) = (title.map(|t| one_line(&t)), reveal(cwd));
+        if let Some(s) = self.find(&id) {
+            (s.title, s.cwd) = (title, cwd);
+        } else if parent.is_some() {
+            self.children.push(Session::new(id, parent, title, cwd));
+        } else {
+            self.children.clear();
+            self.replays.clear();
+            self.outbox.clear();
+            self.root = Some(Session::new(id, None, title, cwd));
+        }
+    }
+
+    fn find(&mut self, id: &SessionId) -> Option<&mut Session> {
+        self.root.iter_mut().chain(&mut self.children).find(|s| s.id == *id)
+    }
+
+    /// The connection is gone: nothing that was under way can be relied on.
+    fn lost(&mut self) {
+        self.replays.clear();
+        for o in &mut self.outbox {
+            if matches!(o.delivery, Delivery::Sent | Delivery::Visible) {
+                o.delivery = Delivery::Unknown;
+            }
+        }
+        for s in self.root.iter_mut().chain(&mut self.children) {
+            // The server asks again after a reconnect. An answer to the old question would go nowhere.
+            s.questions.clear();
+            s.activity = Activity::Unknown;
+        }
+    }
+
+    // What the user can do. Each returns the request to send.
+
+    /// Send a prompt. `None` if that is not possible now, so that the caller keeps the text.
+    pub fn prompt(&mut self, text: &str) -> Option<Request> {
+        if !self.is_ready() || text.trim().is_empty() {
+            return None;
+        }
+        let submission = SubmissionId(uuid::Uuid::new_v4().to_string());
+        self.outbox.push(Outgoing { submission: submission.clone(), text: text.to_owned(), delivery: Delivery::Sent });
+        self.request(Action::Prompt { submission, text: text.to_owned() })
+    }
+
+    /// Send the prompt again as the same submission, so that a server which remembers it does not run it twice.
+    pub fn resend(&mut self, submission: &SubmissionId) -> Option<Request> {
+        if !self.is_ready() {
+            return None;
+        }
+        let o = self.outbox.iter_mut().find(|o| o.submission == *submission)?;
+        if matches!(o.delivery, Delivery::Sent | Delivery::Visible) {
+            return None;
+        }
+        o.delivery = Delivery::Sent;
+        let action = Action::Prompt { submission: o.submission.clone(), text: o.text.clone() };
+        self.request(action)
+    }
+
+    /// Prompts of unknown delivery, but only if the server states that a repetition is safe.
+    pub fn resend_safely(&mut self) -> Vec<Request> {
+        if !self.capabilities.keeps_submissions || !self.is_ready() {
+            return Vec::new();
+        }
+        let ids: Vec<_> =
+            self.outbox.iter().filter(|o| o.delivery == Delivery::Unknown).map(|o| o.submission.clone()).collect();
+        ids.iter().filter_map(|id| self.resend(id)).collect()
+    }
+
+    /// Forget a prompt that was refused or whose delivery is unknown. Returns its text.
+    pub fn discard(&mut self, submission: &SubmissionId) -> Option<String> {
+        let at = self.outbox.iter().position(|o| {
+            o.submission == *submission && matches!(o.delivery, Delivery::Unknown | Delivery::Refused(_))
+        })?;
+        Some(self.outbox.remove(at).text)
+    }
+
+    /// Stop the current work, if there is any.
+    #[must_use]
+    pub fn cancel(&self) -> Option<Request> {
+        let busy = self.session()?.is_busy() || self.outbox.iter().any(|o| o.delivery == Delivery::Sent);
+        if busy && self.is_ready() { self.request(Action::Cancel) } else { None }
+    }
+
+    /// Answer a question. It disappears at once, so that it cannot be answered twice.
+    pub fn answer(&mut self, id: &QuestionId, answer: Answer) -> Option<Request> {
+        if self.link != Link::Ready {
+            return None;
+        }
+        let generation = self.generation;
+        let s = self.root.iter_mut().chain(&mut self.children).find(|s| s.questions.iter().any(|q| q.id == *id))?;
+        s.questions.retain(|q| q.id != *id);
+        Some(Request { generation, session: s.id.clone(), action: Action::Answer { question: id.clone(), answer } })
+    }
+
+    #[must_use]
+    pub fn set(&self, setting: &str, value: &str) -> Option<Request> {
+        if !self.is_ready() {
+            return None;
+        }
+        self.request(Action::Set { setting: setting.to_owned(), value: value.to_owned() })
+    }
+
+    fn request(&self, action: Action) -> Option<Request> {
+        Some(Request { generation: self.generation, session: self.root.as_ref()?.id.clone(), action })
+    }
+}
+
+/// Titles and names share a line with other text.
+fn one_line(text: &str) -> String {
+    reveal(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn message(role: Role) -> Item {
+    let text = String::new();
+    match role {
+        Role::User => Item::User { text },
+        Role::Assistant => Item::Assistant { text },
+        Role::Thought => Item::Thought { text },
+    }
+}
+
+fn update(s: &mut Session, event: Event) {
+    match event {
+        Event::Title { title } => s.title = title.map(|t| one_line(&t)),
+        Event::Activity { activity } => {
+            s.activity = match activity {
+                Activity::Idle { stop: Some(Stop::Failed(reason)) } => {
+                    Activity::Idle { stop: Some(Stop::Failed(one_line(&reason))) }
+                }
+                other => other,
+            }
+        }
+        Event::TextAppended { id, role, text: more } => s.transcript.upsert(
+            &id,
+            || message(role),
+            |item| {
+                if let Item::User { text } | Item::Assistant { text } | Item::Thought { text } = item {
+                    text.push_str(&clean(&more));
+                }
+            },
+        ),
+        Event::TextReplaced { id, role, text: new } => s.transcript.upsert(
+            &id,
+            || message(role),
+            |item| {
+                if let Item::User { text } | Item::Assistant { text } | Item::Thought { text } = item {
+                    *text = clean(&new).into_owned();
+                }
+            },
+        ),
+        Event::Tool { id, patch } => tool(s, &id, patch),
+        Event::ToolOutput { id, text: more } => s.transcript.upsert(
+            &id,
+            || Item::Tool(ToolCall::default()),
+            |item| {
+                if let Item::Tool(call) = item {
+                    let more = clean(&more);
+                    if let Some(ToolContent::Output { text }) = call.content.last_mut() {
+                        text.push_str(&more);
+                    } else {
+                        call.content.push(ToolContent::Output { text: more.into_owned() });
+                    }
+                }
+            },
+        ),
+        Event::Notice { id, level, text } => {
+            s.transcript.upsert(&id, || Item::Notice { level, text: clean(&text).into_owned() }, |_| {});
+        }
+        Event::Asked { mut question } => {
+            question.title = one_line(&question.title);
+            question.detail = question.detail.as_deref().map(reveal);
+            for c in &mut question.choices {
+                c.label = one_line(&c.label);
+            }
+            s.questions.retain(|q| q.id != question.id);
+            s.questions.push(question);
+        }
+        Event::Settled { id } => s.questions.retain(|q| q.id != id),
+        Event::Settings { mut settings } => {
+            for setting in &mut settings {
+                setting.name = one_line(&setting.name);
+                for v in &mut setting.values {
+                    v.name = one_line(&v.name);
+                }
+            }
+            s.settings = settings;
+        }
+        Event::Commands { mut commands } => {
+            for c in &mut commands {
+                c.name = one_line(&c.name);
+                c.description = one_line(&c.description);
+            }
+            s.commands = commands;
+        }
+        Event::Plan { mut steps } => {
+            for step in &mut steps {
+                step.text = one_line(&step.text);
+            }
+            s.plan = steps;
+        }
+        Event::Usage { usage } => s.usage = Some(usage),
+        // Handled by the client.
+        Event::Link { .. }
+        | Event::Hello { .. }
+        | Event::Opened { .. }
+        | Event::ReplayStarted
+        | Event::ReplayFinished
+        | Event::ReplayAborted
+        | Event::PromptInserted { .. }
+        | Event::PromptRefused { .. } => {}
+    }
+}
+
+fn tool(s: &mut Session, id: &ItemId, patch: ToolPatch) {
+    s.transcript.upsert(
+        id,
+        || Item::Tool(ToolCall::default()),
+        |item| {
+            let Item::Tool(call) = item else { return };
+            if let Some(title) = patch.title {
+                call.title = one_line(&title);
+            }
+            if let Some(kind) = patch.kind {
+                call.kind = kind;
+            }
+            if let Some(status) = patch.status {
+                call.status = status;
+            }
+            if let Some(content) = patch.content {
+                call.content = content
+                    .into_iter()
+                    .map(|c| match c {
+                        ToolContent::Text { text } => ToolContent::Text { text: clean(&text).into_owned() },
+                        ToolContent::Output { text } => ToolContent::Output { text: clean(&text).into_owned() },
+                        ToolContent::Diff { path, old, new } => ToolContent::Diff {
+                            path: reveal(&path),
+                            old: old.map(|o| clean(&o).into_owned()),
+                            new: clean(&new).into_owned(),
+                        },
+                    })
+                    .collect();
+            }
+        },
+    );
+}
