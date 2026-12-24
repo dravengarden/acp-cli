@@ -7,6 +7,7 @@ use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::style::{Print, PrintStyledContent};
 use crossterm::terminal::{Clear, ClearType};
+use ratatui::Viewport;
 use ratatui::backend::IntoCrossterm as _;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -39,6 +40,11 @@ impl Place {
             }
         };
         Ok(Self { top, height: 0, size: crossterm::terminal::size()? })
+    }
+
+    /// Until it has made room.
+    pub fn viewport(&self) -> Viewport {
+        Viewport::Fixed(Rect::new(0, self.top, self.size.0, 1))
     }
 
     /// Print rows where the interface is, and give it `height` rows below them. It has to be drawn again.

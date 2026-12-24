@@ -197,7 +197,7 @@ impl Console {
         let place = if inline { Some(Place::find(&mut stdout())?) } else { None };
         Ok(Self {
             screen: Some(screen),
-            terminal: terminal(Viewport::Fullscreen)?,
+            terminal: terminal(place.as_ref().map_or(Viewport::Fullscreen, Place::viewport))?,
             place,
             input: Input::read(),
             title: String::new(),
@@ -408,7 +408,7 @@ impl Console {
             Some(place) if !full => {
                 // It has to make room again.
                 place.height = 0;
-                Viewport::Fixed(Rect::new(0, place.top, place.size.0, 1))
+                place.viewport()
             }
             _ => Viewport::Fullscreen,
         };
@@ -424,12 +424,13 @@ impl Console {
         }
         self.enter(self.place.is_none() || app.is_full())?;
         if let Some(place) = self.place.as_mut().filter(|_| !app.is_full()) {
-            let out = self.terminal.backend_mut();
-            queue!(out, BeginSynchronizedUpdate)?;
+            queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let size = (size.width, size.height);
             let lost = place.size != size;
             if lost {
-                place.clear(out, size)?;
+                // This clears the screen if there are fewer columns, so nothing may be printed before.
+                self.terminal.resize(Rect::new(0, 0, size.0, 1))?;
+                place.clear(self.terminal.backend_mut(), size)?;
                 app.reprint();
             }
             let mut rows = app.finished(size.0, false);
@@ -439,9 +440,7 @@ impl Console {
             }
             let height = app.wanted(size.0, now);
             if !rows.is_empty() || height != place.height {
-                let area = place.make_room(out, &rows, height, self.theme.links)?;
-                // A narrower terminal is first cleared from its start.
-                self.terminal.resize(Rect { width: size.0, ..area })?;
+                let area = place.make_room(self.terminal.backend_mut(), &rows, height, self.theme.links)?;
                 self.terminal.resize(area)?;
             }
         }

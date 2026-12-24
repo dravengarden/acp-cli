@@ -13,6 +13,8 @@ pub struct Screen {
     pub raw: Vec<u8>,
     /// Finished frames.
     pub frames: usize,
+    /// A frame has begun and not ended, so the screen is neither the old one nor the new one.
+    drawing: bool,
 }
 
 impl Screen {
@@ -21,12 +23,13 @@ impl Screen {
     }
 }
 
+type Keys = Arc<Mutex<Box<dyn Write + Send>>>;
 type Shared = Arc<(Mutex<Screen>, Condvar)>;
 
 pub struct Terminal {
     pub child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
-    keys: Box<dyn Write + Send>,
+    keys: Keys,
     screen: Shared,
 }
 
@@ -50,6 +53,7 @@ pub fn command(home: &Path, arguments: &[&str]) -> (String, bool) {
     (String::from_utf8(text).unwrap(), output.status.success())
 }
 
+const FRAME_START: &[u8] = b"\x1b[?2026h";
 const FRAME_END: &[u8] = b"\x1b[?2026l";
 
 impl Terminal {
@@ -59,11 +63,22 @@ impl Terminal {
 
     /// The directory is the home of the user, too.
     pub fn start_in(home: &Path, arguments: &[&str], columns: u16, rows: u16) -> Self {
-        let size = PtySize { rows, cols: columns, pixel_width: 0, pixel_height: 0 };
-        let pair = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_acp-cli"));
         command.args(arguments);
         command.args(["--theme", "dark"]);
+        Self::spawn(home, command, columns, rows)
+    }
+
+    /// Run a script of the shell, in which `$0` is the program.
+    pub fn start_shell(script: &str, columns: u16, rows: u16) -> Self {
+        let mut command = CommandBuilder::new("sh");
+        command.args(["-c", script, env!("CARGO_BIN_EXE_acp-cli")]);
+        Self::spawn(Path::new(env!("CARGO_MANIFEST_DIR")), command, columns, rows)
+    }
+
+    fn spawn(home: &Path, mut command: CommandBuilder, columns: u16, rows: u16) -> Self {
+        let size = PtySize { rows, cols: columns, pixel_width: 0, pixel_height: 0 };
+        let pair = native_pty_system().openpty(size).unwrap();
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env_remove("NO_COLOR");
@@ -74,9 +89,12 @@ impl Terminal {
         command.cwd(home);
         let child = pair.slave.spawn_command(command).unwrap();
         let mut output = pair.master.try_clone_reader().unwrap();
-        let screen = Screen { parser: vt100::Parser::new(rows, columns, 0), raw: Vec::new(), frames: 0 };
+        let screen =
+            Screen { parser: vt100::Parser::new(rows, columns, 10_000), raw: Vec::new(), frames: 0, drawing: false };
         let screen: Shared = Arc::new((Mutex::new(screen), Condvar::new()));
         let shared = screen.clone();
+        let keys: Keys = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let answers = keys.clone();
         std::thread::spawn(move || {
             let mut bytes = vec![0; 65536];
             while let Ok(count @ 1..) = output.read(&mut bytes) {
@@ -86,16 +104,26 @@ impl Terminal {
                 screen.raw.extend_from_slice(&bytes[..count]);
                 let frames = screen.raw[from..].windows(FRAME_END.len()).filter(|w| *w == FRAME_END).count();
                 screen.frames += frames;
+                let last = |mark: &[u8]| screen.raw[from..].windows(mark.len()).rposition(|w| w == mark);
+                let (start, end) = (last(FRAME_START), last(FRAME_END));
+                if start.or(end).is_some() {
+                    screen.drawing = start > end;
+                }
+                // It asks where the cursor is.
+                if bytes[..count].windows(4).any(|w| w == b"\x1b[6n") {
+                    let (row, column) = screen.parser.screen().cursor_position();
+                    write!(answers.lock().unwrap(), "\x1b[{};{}R", row + 1, column + 1).unwrap();
+                }
                 shared.1.notify_all();
             }
         });
-        let keys = pair.master.take_writer().unwrap();
         Self { child, master: pair.master, keys, screen }
     }
 
     pub fn send(&mut self, keys: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
-        self.keys.flush().unwrap();
+        let mut writer = self.keys.lock().unwrap();
+        writer.write_all(keys.as_bytes()).unwrap();
+        writer.flush().unwrap();
     }
 
     pub fn resize(&self, columns: u16, rows: u16) {
@@ -105,6 +133,23 @@ impl Terminal {
 
     pub fn text(&self) -> String {
         self.screen.0.lock().unwrap().text()
+    }
+
+    /// What can be reached by scrolling up, with the screen.
+    pub fn everything(&self) -> String {
+        self.until("a whole frame", |_| true);
+        let mut shared = self.screen.0.lock().unwrap();
+        let screen = shared.parser.screen_mut();
+        let columns = screen.size().1;
+        screen.set_scrollback(usize::MAX);
+        let mut lines = Vec::new();
+        for above in (1..=screen.scrollback()).rev() {
+            screen.set_scrollback(above);
+            lines.extend(screen.rows(0, columns).next());
+        }
+        screen.set_scrollback(0);
+        lines.extend(screen.rows(0, columns));
+        lines.join("\n")
     }
 
     pub fn frames(&self) -> usize {
@@ -130,7 +175,7 @@ impl Terminal {
         let mut screen = self.screen.0.lock().unwrap();
         loop {
             let text = screen.text();
-            if wanted(&text) {
+            if !screen.drawing && wanted(&text) {
                 return start.elapsed();
             }
             assert!(start.elapsed() < Duration::from_secs(30), "waited for {what}, but the screen is\n{text}");

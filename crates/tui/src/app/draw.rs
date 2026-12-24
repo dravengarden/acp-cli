@@ -24,7 +24,9 @@ impl App {
     /// The lines above the composer, and the rows of what is written or asked.
     fn parts(&self, width: u16, height: u16, spinner: &'static str, now: Instant) -> (Vec<Line<'static>>, u16, u16) {
         let work = self.work(width, spinner, now);
-        let most = height.saturating_sub(4).max(1);
+        // Without a screen of its own the transcript may need no row.
+        let others = if self.printed.is_some() { 2 } else { 4 };
+        let most = height.saturating_sub(others).max(1);
         // In the last rows of a terminal it may take as much as it could on a whole screen.
         let screen = self.printed.as_ref().map_or(height, |p| p.screen);
         let input = match (self.client.question(), &self.card) {
@@ -63,7 +65,7 @@ impl App {
             }
             return;
         }
-        if area.width < 8 || area.height < 4 {
+        if area.width < 8 || area.height < if self.printed.is_some() { 2 } else { 4 } {
             return buf.set_style(area, self.theme.dim);
         }
         let tick = now.saturating_duration_since(self.started).as_millis() / TICK.as_millis();
