@@ -59,7 +59,7 @@ impl Bench {
     }
 
     pub async fn prompt(&mut self, text: &str) {
-        let request = self.client.prompt(text);
+        let request = self.client.prompt(text, Vec::new());
         self.send(request).await;
     }
 

@@ -13,6 +13,7 @@ repository.workspace = true
 demo = ["tokio/time", "tokio/rt", "tokio/macros"]
 
 [dependencies]
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

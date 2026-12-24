@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use acp_cli_acp::Agent;
 use acp_cli_core::backend::{Backend, Connection};
+use acp_cli_core::event::Request;
 use acp_cli_core::model::{Answer, Field, FieldKind, FieldValue, Link, TextFormat};
 use acp_cli_core::state::Client;
 
@@ -59,6 +60,22 @@ pub async fn sessions(agent: Agent) -> io::Result<()> {
         println!("{}", acp_cli_core::text::reveal(line.trim_end()));
     }
     Ok(())
+}
+
+/// Change something about a session. `None` from `change` means that the server cannot do that.
+pub async fn change(agent: Agent, change: impl FnOnce(&mut Client) -> Option<Request>) -> io::Result<()> {
+    let (mut client, mut connection) = connect(agent).await?;
+    problem(&client)?;
+    let Some(request) = change(&mut client) else {
+        leave(connection).await;
+        return Err(io::Error::other("this server cannot do that"));
+    };
+    let _ = connection.requests.send(request).await;
+    // The new list comes when it is done, after what went wrong.
+    listed(&mut client, &mut connection).await?;
+    leave(connection).await;
+    problem(&client)?;
+    client.complaint().map_or(Ok(()), |text| Err(io::Error::other(text.to_owned())))
 }
 
 pub async fn test(agent: Agent) -> io::Result<()> {

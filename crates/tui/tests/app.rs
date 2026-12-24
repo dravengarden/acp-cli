@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 use acp_cli_core::demo::entry;
 use acp_cli_core::event::{Action, Envelope, Event as Server, ToolPatch};
 use acp_cli_core::model::{
-    Activity, Answer, Capabilities, Choice, ChoiceKind, Command, Field, FieldKind, FieldOption, FieldValue, Link,
-    Question, Role, SessionEntry, SessionId, Setting, SettingRole, SettingValue, Stop, SubmissionId, TextFormat,
-    ToolContent,
+    Activity, Answer, Capabilities, Choice, ChoiceKind, Command, Field, FieldKind, FieldOption, FieldValue, Image,
+    Level, Link, Question, Role, SessionEntry, SessionId, Setting, SettingRole, SettingValue, Stop, SubmissionId,
+    TextFormat, ToolContent,
 };
-use acp_cli_tui::{App, Background, Effect, Options, Theme};
+use acp_cli_tui::{App, Background, Effect, Keys, Options, Theme};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -25,7 +25,11 @@ struct Bench {
 impl Bench {
     fn new(width: u16, height: u16) -> Self {
         let now = Instant::now();
-        let app = App::new(Theme::new(Background::Dark), Options { files: true, servers: true }, now);
+        Self::with(width, height, Options { files: true, servers: true, images: true, ..Options::default() }, now)
+    }
+
+    fn with(width: u16, height: u16, options: Options, now: Instant) -> Self {
+        let app = App::new(Theme::new(Background::Dark), options, now);
         let mut bench =
             Self { app, terminal: Terminal::new(TestBackend::new(width, height)).unwrap(), now, generation: 1 };
         bench.connect(None);
@@ -34,7 +38,9 @@ impl Bench {
 
     fn connect(&mut self, history: Option<usize>) {
         let connection = |event| Envelope { generation: self.generation, session: None, event };
-        let hello = Server::Hello { server: "test".into(), capabilities: Capabilities::default() };
+        let capabilities =
+            Capabilities { images: true, rename: true, delete: true, fork: true, ..Capabilities::default() };
+        let hello = Server::Hello { server: "test".into(), capabilities };
         let events = [connection(hello), connection(Server::Link { link: Link::Ready })];
         for event in events {
             self.app.apply(event, self.now);
@@ -132,7 +138,7 @@ fn a_prompt_is_sent_and_shown_once() {
     let mut b = Bench::new(60, 20);
     b.write("hello");
     let effects = b.press(KeyCode::Enter);
-    let Some(Action::Prompt { submission, text }) = sent(&effects) else { panic!("{effects:?}") };
+    let Some(Action::Prompt { submission, text, .. }) = sent(&effects) else { panic!("{effects:?}") };
     assert_eq!(text, "hello");
     assert_eq!(b.rows().iter().filter(|r| r.contains("hello")).count(), 1);
     let submission: SubmissionId = submission.clone();
@@ -598,4 +604,198 @@ fn the_mode_is_chosen_and_not_just_changed() {
     b.key(KeyCode::BackTab, KeyModifiers::SHIFT);
     let wanted = Action::Set { setting: "mode".into(), value: "all".into() };
     assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&wanted));
+}
+
+// Commands about the session.
+
+fn notice(b: &mut Bench, text: &str) {
+    let event = Server::Notice { id: "n".into(), level: Level::Error, text: text.into() };
+    b.app.apply(Envelope { generation: b.generation, session: None, event }, b.now);
+}
+
+#[test]
+fn a_session_gets_another_title_and_another_one_is_deleted() {
+    let mut b = Bench::new(70, 24);
+    b.server(Server::Title { title: Some("Old".into()) });
+    b.write("/rename");
+    assert!(b.press(KeyCode::Enter).is_empty() && b.sees("› /rename Old"));
+    b.write(" and new");
+    let wanted = Action::Rename { session: "s".into(), title: "Old and new".into() };
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&wanted));
+
+    b.write("/resume");
+    b.press(KeyCode::Enter);
+    list(&mut b);
+    let delete = |b: &mut Bench| b.key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(delete(&mut b).is_empty() && b.sees("This session is open"));
+    b.press(KeyCode::Down);
+    assert!(delete(&mut b).is_empty() && b.sees("Keep it"));
+    b.press(KeyCode::Enter);
+    assert!(b.sees("About other"), "back in the list");
+    b.press(KeyCode::Down);
+    delete(&mut b);
+    b.press(KeyCode::Down);
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Delete { session: "other".into() }));
+    notice(&mut b, "The session was not deleted: no");
+    assert!(b.sees("was not deleted"));
+}
+
+#[test]
+fn going_back_brings_the_message_back() {
+    let mut b = Bench::new(70, 24);
+    b.write("/rew");
+    assert!(!b.sees("/rewind"), "there is nothing to go back to");
+    b.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for (id, text) in [("1", "first"), ("2", "second [Image #4]")] {
+        b.server(Server::Checkpoint { id: format!("c{id}"), place: Some((id.into(), false)), rewind: Some(true) });
+        b.server(Server::TextReplaced { id: id.into(), role: Role::User, text: text.into() });
+        b.text(&format!("a{id}"), Role::Assistant, "answer");
+    }
+    b.write("/rewind");
+    b.press(KeyCode::Enter);
+    assert!(b.sees("Go back to before") && b.sees("› second"));
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Rewind { checkpoint: "c2".into() }));
+    b.write("draft");
+    b.server(Server::Rewound { checkpoint: "c2".into() });
+    assert!(b.sees("› second [Earlier image #4]") && b.sees("draft put away") && b.sees("first"));
+}
+
+#[test]
+fn a_subagent_can_be_watched() {
+    let mut b = Bench::new(70, 24);
+    b.text("a", Role::Assistant, "I am the parent");
+    let mut child = |event| {
+        b.app.apply(Envelope { generation: 1, session: Some("kid".into()), event }, b.now);
+    };
+    child(Server::Opened { title: Some("Look around".into()), cwd: "/work".into(), parent: Some("s".into()) });
+    child(Server::TextReplaced { id: "k".into(), role: Role::Assistant, text: "I am the child".into() });
+    b.write("/agents");
+    b.press(KeyCode::Enter);
+    b.press(KeyCode::Enter);
+    assert!(b.sees("I am the child") && b.sees("You see Look around") && !b.sees("I am the parent"));
+    assert!(b.press(KeyCode::Esc).is_empty());
+    assert!(b.sees("I am the parent") && !b.sees("I am the child"));
+}
+
+#[test]
+fn a_copy_of_the_session_is_opened() {
+    let mut b = Bench::new(70, 24);
+    b.write("/fork");
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Fork));
+}
+
+// Images.
+
+#[test]
+fn images_are_sent_with_their_marks() {
+    let image = |data: &str| Image { media: "image/png".into(), data: data.into() };
+    let mut b = Bench::new(70, 24);
+    let paste = |b: &mut Bench, text: &str| b.app.handle(Event::Paste(text.into()), b.now);
+    assert_eq!(b.key(KeyCode::Char('v'), KeyModifiers::CONTROL), [Effect::PasteImage]);
+    b.app.attach(Some(image("one")), b.now);
+    let effects = paste(&mut b, "/tmp/two.png");
+    assert_eq!(effects, [Effect::Attach { path: "/tmp/two.png".into(), text: "/tmp/two.png".into() }]);
+    b.app.attach(Some(image("two")), b.now);
+    b.app.attach(Some(image("three")), b.now);
+    assert!(b.sees("› [Image #1] [Image #2] [Image #3]"));
+    // The space, and then the whole mark.
+    b.press(KeyCode::Backspace);
+    b.press(KeyCode::Backspace);
+    let effects = b.press(KeyCode::Enter);
+    let Some(Action::Prompt { text, images, .. }) = sent(&effects) else { panic!("{effects:?}") };
+    assert_eq!((text.as_str(), images.as_slice()), ("[Image #1] [Image #2]", &[image("one"), image("two")][..]));
+    assert!(effects.contains(&Effect::Remember("[Earlier image #1] [Earlier image #2]".into())));
+
+    // One that did not arrive can be edited, and still has them.
+    b.generation = 2;
+    b.connect(None);
+    b.key(KeyCode::Char('e'), KeyModifiers::ALT);
+    assert!(b.sees("› [Image #4] [Image #5]"));
+    let effects = b.press(KeyCode::Enter);
+    assert!(matches!(sent(&effects), Some(Action::Prompt { images, .. }) if images.len() == 2));
+}
+
+// The whole screen for one entry.
+
+#[test]
+fn an_entry_can_be_read_and_searched_as_a_whole() {
+    let mut b = Bench::new(60, 12);
+    b.text("a", Role::Assistant, "before");
+    let patch = ToolPatch {
+        title: Some("make".into()),
+        content: Some(vec![ToolContent::output(lines("out", 3_000))]),
+        ..ToolPatch::default()
+    };
+    b.server(Server::Tool { id: "t".into(), patch });
+    b.rows();
+    b.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert!(b.sees("2 of 2") && b.sees("out 0") && b.sees("/3001"));
+    b.press(KeyCode::Char('/'));
+    b.write("OUT 299");
+    b.press(KeyCode::Enter);
+    assert!(b.sees("out 299") && b.sees("1 of 11 matches"));
+    b.press(KeyCode::Char('N'));
+    assert!(b.sees("out 2999") && b.sees("11 of 11"));
+    b.press(KeyCode::Home);
+    b.press(KeyCode::Left);
+    assert!(b.sees("1 of 2") && b.sees("before"));
+    assert_eq!(b.press(KeyCode::Char('y')).last(), Some(&Effect::Copy("before".into())));
+    b.press(KeyCode::Esc);
+    assert!(b.sees("1 of 2"), "the first one ends the search");
+    b.press(KeyCode::Char('q'));
+    assert!(b.sees("Ask the agent"));
+}
+
+// Keys.
+
+#[test]
+fn vim_writes_and_stops() {
+    let mut b = Bench::new(60, 20);
+    b.write("/vim");
+    b.press(KeyCode::Enter);
+    b.server(Server::Activity { activity: Activity::Running });
+    b.write("one two");
+    assert!(b.press(KeyCode::Esc).is_empty() && b.sees("NORMAL"), "it does not stop the work");
+    b.write("bD");
+    assert!(b.sees("› one") && !b.sees("two"));
+    assert_eq!(sent(&b.press(KeyCode::Esc)), Some(&Action::Cancel));
+    assert!(sent(&b.press(KeyCode::Enter)).is_some());
+    b.write("dd");
+    assert!(b.sees("› dd") && !b.sees("NORMAL"), "the next prompt is written at once");
+}
+
+#[test]
+fn chosen_keys_are_used_and_shown() {
+    let chosen = [("view".to_owned(), vec!["f2".to_owned()]), ("stash".to_owned(), vec!["alt+s".to_owned()])];
+    let options = Options { keys: Keys::new(&chosen.into()).unwrap(), ..Options::default() };
+    let mut b = Bench::with(80, 40, options, Instant::now());
+    b.write("draft");
+    b.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    assert!(b.sees("draft put away  Alt+S"));
+    b.press(KeyCode::F(1));
+    assert!(b.sees("  F2 ") && b.sees("  Alt+S ") && !b.sees("Ctrl+T"));
+}
+
+#[test]
+fn the_help_can_be_scrolled() {
+    let mut b = Bench::new(80, 12);
+    b.press(KeyCode::Char('?'));
+    assert!(b.sees("Enter") && b.sees("show the rest") && !b.sees("Drag"));
+    b.press(KeyCode::PageDown);
+    b.press(KeyCode::PageDown);
+    assert!(b.sees("Drag"));
+    b.press(KeyCode::Char('x'));
+    assert!(b.sees("Ask the agent"));
+}
+
+#[test]
+fn colors_of_a_command_are_shown_and_nothing_else_of_them() {
+    let mut b = Bench::new(60, 20);
+    let patch = ToolPatch {
+        title: Some("test".into()),
+        content: Some(vec![ToolContent::output("\u{1b}[31mred\u{1b}[0m plain")]),
+        ..ToolPatch::default()
+    };
+    b.server(Server::Tool { id: "t".into(), patch });
+    assert!(b.sees("red plain"));
 }

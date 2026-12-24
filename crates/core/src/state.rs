@@ -4,10 +4,10 @@ use std::collections::HashMap;
 
 use crate::event::{Action, Envelope, Event, Request, ToolPatch};
 use crate::model::{
-    Activity, Answer, Capabilities, Command, FieldKind, Item, ItemId, Link, PlanStep, Question, QuestionId, Role,
-    SessionEntry, SessionId, Setting, Stop, SubmissionId, ToolCall, ToolContent, Usage,
+    Activity, Answer, Capabilities, Checkpoint, Command, FieldKind, Image, Item, ItemId, Link, PlanStep, Question,
+    QuestionId, Role, SessionEntry, SessionId, Setting, Stop, SubmissionId, ToolCall, ToolContent, Usage,
 };
-use crate::text::{clean, reveal};
+use crate::text::{append_output, clean, reveal};
 use crate::transcript::Transcript;
 
 #[derive(Debug)]
@@ -23,6 +23,7 @@ pub struct Session {
     pub commands: Vec<Command>,
     pub plan: Vec<PlanStep>,
     pub usage: Option<Usage>,
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 impl Session {
@@ -39,7 +40,35 @@ impl Session {
             commands: Vec::new(),
             plan: Vec::new(),
             usage: None,
+            checkpoints: Vec::new(),
         }
+    }
+
+    /// How many entries are before a checkpoint.
+    fn place(&self, checkpoint: &Checkpoint) -> Option<usize> {
+        Some(self.transcript.position(&checkpoint.item)? + usize::from(checkpoint.after))
+    }
+
+    /// The messages of the user that the session can go back to, the last one first, each with the name of its checkpoint.
+    #[must_use]
+    pub fn rewinds(&self) -> Vec<(String, String)> {
+        let mut places: Vec<_> =
+            self.checkpoints.iter().filter(|c| c.rewind).filter_map(|c| Some((self.place(c)?, &c.id))).collect();
+        places.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut end = self.transcript.len();
+        let mut found = Vec::new();
+        for (from, id) in places {
+            let message = (from..end).find_map(|at| match self.transcript.get(at)?.into_owned() {
+                Item::User { text } => Some(text),
+                _ => None,
+            });
+            // A checkpoint further ahead leads to the same message and keeps more.
+            if let Some(text) = message {
+                found.push((id.clone(), text));
+                end = from;
+            }
+        }
+        found
     }
 
     #[must_use]
@@ -53,6 +82,7 @@ impl Session {
 pub struct Outgoing {
     pub submission: SubmissionId,
     pub text: String,
+    pub images: Vec<Image>,
     pub delivery: Delivery,
     /// The user stopped the work since. Then only the user sends it again.
     pub stopped: bool,
@@ -93,6 +123,7 @@ pub struct Client {
     questions: Vec<Question>,
     account: Option<String>,
     sessions: Option<Vec<SessionEntry>>,
+    complaint: Option<String>,
 }
 
 impl Client {
@@ -136,6 +167,12 @@ impl Client {
     #[must_use]
     pub fn sessions(&self) -> Option<&[SessionEntry]> {
         self.sessions.as_deref()
+    }
+
+    /// What the server last said about a request that belongs to no session, such as why a session cannot be deleted.
+    #[must_use]
+    pub fn complaint(&self) -> Option<&str> {
+        self.complaint.as_deref()
     }
 
     /// The first question that waits, with the session that asks it, if it is one.
@@ -183,6 +220,7 @@ impl Client {
                 ask(&mut self.questions, question);
                 return Some(Signal::Asked);
             }
+            (None, Event::Notice { text, .. }) => self.complaint = Some(one_line(&text)),
             (None, Event::Settled { id }) => self.questions.retain(|q| q.id != id),
             (Some(id), Event::Opened { title, cwd, parent }) => self.open(id, title, &cwd, parent),
             (Some(id), Event::ReplayStarted) => {
@@ -217,7 +255,7 @@ impl Client {
                 if self.root.as_ref().is_some_and(|s| s.id == id)
                     && let Event::TextReplaced { role: Role::User, text, .. }
                     | Event::TextAppended { role: Role::User, text, .. } = &event
-                    && let Some(o) = self.outbox.iter_mut().find(|o| o.delivery == Delivery::Sent && o.text == *text)
+                    && let Some(o) = self.outbox.iter_mut().find(|o| o.delivery == Delivery::Sent && o.is(text))
                 {
                     // Only hides our own copy of the text. The answer decides whether it was this prompt.
                     o.delivery = Delivery::Visible;
@@ -277,7 +315,7 @@ impl Client {
     // What the user can do. Each returns the request to send.
 
     /// Send a prompt. `None` if that is not possible now, so that the caller keeps the text.
-    pub fn prompt(&mut self, text: &str) -> Option<Request> {
+    pub fn prompt(&mut self, text: &str, images: Vec<Image>) -> Option<Request> {
         if !self.is_ready() || text.trim().is_empty() {
             return None;
         }
@@ -285,10 +323,11 @@ impl Client {
         self.outbox.push(Outgoing {
             submission: submission.clone(),
             text: text.to_owned(),
+            images: images.clone(),
             delivery: Delivery::Sent,
             stopped: false,
         });
-        self.request(Action::Prompt { submission, text: text.to_owned() })
+        self.request(Action::Prompt { submission, text: text.to_owned(), images })
     }
 
     /// Send the prompt again as the same submission, so that a server which remembers it does not run it twice.
@@ -301,7 +340,8 @@ impl Client {
             return None;
         }
         (o.delivery, o.stopped) = (Delivery::Sent, false);
-        let action = Action::Prompt { submission: o.submission.clone(), text: o.text.clone() };
+        let action =
+            Action::Prompt { submission: o.submission.clone(), text: o.text.clone(), images: o.images.clone() };
         self.request(action)
     }
 
@@ -319,12 +359,12 @@ impl Client {
         ids.iter().filter_map(|id| self.resend(id)).collect()
     }
 
-    /// Forget a prompt that was refused or whose delivery is unknown. Returns its text.
-    pub fn discard(&mut self, submission: &SubmissionId) -> Option<String> {
+    /// Forget a prompt that was refused or whose delivery is unknown. Returns it.
+    pub fn discard(&mut self, submission: &SubmissionId) -> Option<Outgoing> {
         let at = self.outbox.iter().position(|o| {
             o.submission == *submission && matches!(o.delivery, Delivery::Unknown | Delivery::Refused(_))
         })?;
-        Some(self.outbox.remove(at).text)
+        Some(self.outbox.remove(at))
     }
 
     /// Stop the current work, if there is any.
@@ -371,6 +411,42 @@ impl Client {
         (self.link == Link::Ready).then(|| self.connection_request(Action::ListSessions))
     }
 
+    /// Change the title of a session. The list is forgotten until the server sends it again.
+    pub fn rename(&mut self, session: &SessionId, title: &str) -> Option<Request> {
+        let action = Action::Rename { session: session.clone(), title: title.to_owned() };
+        self.capabilities.rename.then(|| self.change_sessions(action)).flatten()
+    }
+
+    /// Delete a session. The open one cannot be deleted, because then there would be none.
+    pub fn delete(&mut self, session: &SessionId) -> Option<Request> {
+        let is_open = self.root.as_ref().is_some_and(|s| s.id == *session);
+        let action = Action::Delete { session: session.clone() };
+        (self.capabilities.delete && !is_open).then(|| self.change_sessions(action)).flatten()
+    }
+
+    fn change_sessions(&mut self, action: Action) -> Option<Request> {
+        if self.link != Link::Ready {
+            return None;
+        }
+        (self.sessions, self.complaint) = (None, None);
+        Some(self.connection_request(action))
+    }
+
+    /// Go on with a copy of the open session.
+    #[must_use]
+    pub fn fork(&self) -> Option<Request> {
+        if self.is_ready() && self.capabilities.fork { self.request(Action::Fork) } else { None }
+    }
+
+    /// Go back to a checkpoint of the open session.
+    #[must_use]
+    pub fn rewind(&self, checkpoint: &str) -> Option<Request> {
+        if !self.is_ready() {
+            return None;
+        }
+        self.request(Action::Rewind { checkpoint: checkpoint.to_owned() })
+    }
+
     /// Open another session, or a new one. `None` while a connection is being made.
     #[must_use]
     pub fn open_session(&self, session: Option<SessionEntry>) -> Option<Request> {
@@ -403,6 +479,13 @@ impl Client {
 
     fn request(&self, action: Action) -> Option<Request> {
         Some(Request { generation: self.generation, session: Some(self.root.as_ref()?.id.clone()), action })
+    }
+}
+
+impl Outgoing {
+    /// Whether a message has the content of this prompt. Images are described behind the text.
+    fn is(&self, message: &str) -> bool {
+        if self.images.is_empty() { message == self.text } else { message.starts_with(&self.text) }
     }
 }
 
@@ -519,6 +602,8 @@ fn update(s: &mut Session, event: Event) {
             s.plan = steps;
         }
         Event::Usage { usage } => s.usage = Some(usage),
+        Event::Checkpoint { id, place, rewind } => checkpoint(s, id, place, rewind),
+        Event::Rewound { checkpoint } => rewound(s, &checkpoint),
         // Handled by the client.
         Event::Link { .. }
         | Event::Hello { .. }
@@ -534,13 +619,34 @@ fn update(s: &mut Session, event: Event) {
     }
 }
 
+fn checkpoint(s: &mut Session, id: String, place: Option<(ItemId, bool)>, rewind: Option<bool>) {
+    let old = s.checkpoints.iter().position(|c| c.id == id).map(|at| s.checkpoints.remove(at));
+    let place = place.or_else(|| old.as_ref().map(|c| (c.item.clone(), c.after)));
+    // Without a place nobody can go there.
+    if let Some((item, after)) = place {
+        let rewind = rewind.unwrap_or(old.is_some_and(|c| c.rewind));
+        s.checkpoints.push(Checkpoint { id, item, after, rewind });
+    }
+}
+
+fn rewound(s: &mut Session, checkpoint: &str) {
+    let Some(at) = s.checkpoints.iter().find(|c| c.id == checkpoint).and_then(|c| s.place(c)) else { return };
+    s.transcript.truncate(at);
+    let transcript = &s.transcript;
+    s.checkpoints.retain(|c| c.id != checkpoint && transcript.position(&c.item).is_some());
+}
+
 /// Clean a part of a tool call. `kept` finds the output that a command already has.
 fn part(content: ToolContent, kept: impl Fn(&str) -> Option<(String, Option<String>)>) -> ToolContent {
     match content {
         ToolContent::Text { text } => ToolContent::Text { text: clean(&text).into_owned() },
         ToolContent::Output { terminal, text, end } => {
             let kept = terminal.as_deref().filter(|_| text.is_empty()).and_then(kept);
-            let (text, end) = kept.unwrap_or_else(|| (clean(&text).into_owned(), end));
+            let (text, end) = kept.unwrap_or_else(|| {
+                let mut cleaned = String::with_capacity(text.len());
+                append_output(&mut cleaned, &text);
+                (cleaned, end)
+            });
             ToolContent::Output { terminal, text, end }
         }
         ToolContent::Patch { text } => ToolContent::Patch { text: clean(&text).into_owned() },
@@ -554,25 +660,23 @@ fn part(content: ToolContent, kept: impl Fn(&str) -> Option<(String, Option<Stri
 
 /// Add to the output of a command, or replace it.
 fn output(call: &mut ToolCall, wanted: Option<String>, more: &str, whole: bool, ended: Option<String>) {
-    let more = clean(more);
     let found = call.content.iter_mut().rev().find_map(|c| match c {
         ToolContent::Output { terminal, text, end } if wanted.is_none() || *terminal == wanted => Some((text, end)),
         _ => None,
     });
     let ended = ended.map(|e| one_line(&e));
-    match found {
-        Some((text, end)) => {
-            if whole {
-                text.clear();
-            }
-            text.push_str(&more);
-            if ended.is_some() {
-                *end = ended;
-            }
+    if let Some((text, end)) = found {
+        if whole {
+            text.clear();
         }
-        None => {
-            call.content.push(ToolContent::Output { terminal: wanted, text: more.into_owned(), end: ended });
+        append_output(text, more);
+        if ended.is_some() {
+            *end = ended;
         }
+    } else {
+        let mut text = String::new();
+        append_output(&mut text, more);
+        call.content.push(ToolContent::Output { terminal: wanted, text, end: ended });
     }
 }
 

@@ -120,7 +120,7 @@ impl ToolStatus {
 pub enum ToolContent {
     /// Markdown.
     Text { text: String },
-    /// Output of a command, as it is.
+    /// Output of a command, as it is. In a state it may contain what [`crate::text::append_output`] leaves in it.
     Output {
         /// Names the command, so that its output can arrive on its own. When a call gets new content without a text for a
         /// command it already had, the text stays.
@@ -149,6 +149,33 @@ impl ToolContent {
             Self::Diff { path, old, new } => path.len() + old.as_ref().map_or(0, String::len) + new.len(),
         }
     }
+}
+
+/// A picture that goes with a prompt.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// Such as `image/png`.
+    pub media: String,
+    /// In base64.
+    pub data: String,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}, {} bytes)", self.media, self.data.len() / 4 * 3)
+    }
+}
+
+/// A place in a session that the server has a name for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub id: String,
+    /// It is next to this entry.
+    pub item: ItemId,
+    /// It is behind the entry and not before it.
+    pub after: bool,
+    /// The session can go back to it.
+    pub rewind: bool,
 }
 
 /// Something only the user can decide.
@@ -298,6 +325,7 @@ pub enum Link {
 
 /// What the server offers beyond prompts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "each is offered or not, whatever the others are")]
 pub struct Capabilities {
     /// The server states that it recognizes a prompt that is sent again, also after a lost connection.
     pub keeps_submissions: bool,
@@ -307,6 +335,18 @@ pub struct Capabilities {
     /// There is a way to log in.
     #[serde(default)]
     pub login: bool,
+    /// Prompts may have images.
+    #[serde(default)]
+    pub images: bool,
+    /// The user can change the titles of sessions.
+    #[serde(default)]
+    pub rename: bool,
+    /// The user can delete sessions.
+    #[serde(default)]
+    pub delete: bool,
+    /// A session can go on as two.
+    #[serde(default)]
+    pub fork: bool,
 }
 
 /// An earlier session that can be opened.

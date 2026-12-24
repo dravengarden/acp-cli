@@ -3,11 +3,13 @@
 use std::io::{self, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use acp_cli_core::backend::Connection;
 use acp_cli_core::event::{Envelope, Request};
-use acp_cli_core::model::Link;
+use acp_cli_core::history::History;
+use acp_cli_core::model::{Image, Link};
 use acp_cli_core::servers::{Server, Store};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -26,13 +28,15 @@ use crossterm::{execute, queue};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
-use ratatui::{Frame, Terminal};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use terminal_colorsaurus::{QueryOptions, ThemeMode, theme_mode};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::app::{App, Effect, Options};
+use crate::inline::Place;
+use crate::keys::Keys;
 use crate::servers::{Intent, Servers};
 use crate::theme::{Background, Theme, syntax};
 
@@ -51,6 +55,11 @@ pub struct Settings {
     pub files: Option<PathBuf>,
     /// There are other servers to choose from.
     pub servers: bool,
+    /// Write with the keys of Vim.
+    pub vim: bool,
+    pub keys: Keys,
+    /// Where prompts are kept. Without it they are forgotten at the end.
+    pub history: Option<History>,
 }
 
 /// How a session on the screen ended.
@@ -63,6 +72,12 @@ pub struct Outcome {
     pub needs_login: bool,
 }
 
+/// The time a program has to give out the image in the clipboard.
+const CLIPBOARD: Duration = Duration::from_secs(3);
+
+/// Whether the alternate screen is shown. Leaving it twice would move the cursor.
+static FULL: AtomicBool = AtomicBool::new(false);
+
 /// Restores the terminal when it is dropped.
 struct Screen;
 
@@ -70,32 +85,41 @@ impl Screen {
     fn open() -> io::Result<Self> {
         enable_raw_mode()?;
         let screen = Self;
-        execute!(
-            stdout(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste,
-            EnableFocusChange,
-            // Terminals that do not know this ignore it.
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
+        execute!(stdout(), EnableBracketedPaste, EnableFocusChange, enhance())?;
         Ok(screen)
+    }
+
+    /// Show the alternate screen, or the usual one.
+    fn full(on: bool) -> io::Result<()> {
+        if FULL.swap(on, Ordering::Relaxed) == on {
+            return Ok(());
+        }
+        if on {
+            // Each screen has its own flags for the keyboard.
+            execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, enhance())
+        } else {
+            execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture, LeaveAlternateScreen)
+        }
     }
 
     fn close() {
         // Nothing can be done if this fails.
+        let _ = Self::full(false);
         let _ = execute!(
             stdout(),
             PopKeyboardEnhancementFlags,
             DisableFocusChange,
             DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
             SetTitle(""),
             Show
         );
         let _ = disable_raw_mode();
     }
+}
+
+/// Terminals that do not know this ignore it.
+fn enhance() -> PushKeyboardEnhancementFlags {
+    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
 }
 
 impl Drop for Screen {
@@ -105,12 +129,12 @@ impl Drop for Screen {
 }
 
 /// Reads the terminal in a task of its own. Only that task may poll the stream, because the stream forgets a second waker.
-struct Keys {
+struct Input {
     events: mpsc::Receiver<io::Result<Event>>,
     task: JoinHandle<()>,
 }
 
-impl Keys {
+impl Input {
     fn read() -> Self {
         let (sender, events) = mpsc::channel(BATCH);
         let task = tokio::spawn(async move {
@@ -132,12 +156,16 @@ impl Keys {
     }
 }
 
+type Screenful = Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>;
+
 /// The terminal of the process. It shows one thing after the other, and is restored when it is closed or dropped.
 pub struct Console {
     /// `None` while another program has the terminal.
     screen: Option<Screen>,
-    terminal: Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>,
-    keys: Keys,
+    terminal: Screenful,
+    /// Where the interface is if it has no screen of its own.
+    place: Option<Place>,
+    input: Input,
     title: String,
     theme: Theme,
     hangup: Signal,
@@ -149,22 +177,29 @@ pub struct Console {
 }
 
 impl Console {
-    /// Take the terminal. Needs a running tokio runtime. No `background` asks the terminal for it.
+    /// Take the terminal. Needs a running tokio runtime. No `background` asks the terminal for it. With `inline` a
+    /// connection is shown below what is already in the terminal, and stays there.
     ///
     /// # Errors
     /// If the terminal fails.
-    pub fn open(background: Option<Background>) -> io::Result<Self> {
+    pub fn open(background: Option<Background>, inline: bool) -> io::Result<Self> {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             Screen::close();
             hook(info);
         }));
-        let theme = Theme::new(background.unwrap_or_else(ask_background));
+        let mut theme = Theme::new(background.unwrap_or_else(ask_background));
+        // The console of Linux shows a part of what it does not know.
+        theme.links = !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb") | Err(_));
         std::thread::spawn(syntax);
+        let screen = Screen::open()?;
+        // Before anything else reads what the terminal says.
+        let place = if inline { Some(Place::find(&mut stdout())?) } else { None };
         Ok(Self {
-            screen: Some(Screen::open()?),
-            terminal: Terminal::new(CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout())))?,
-            keys: Keys::read(),
+            screen: Some(screen),
+            terminal: terminal(Viewport::Fullscreen)?,
+            place,
+            input: Input::read(),
             title: String::new(),
             theme,
             hangup: signal(SignalKind::hangup())?,
@@ -197,6 +232,7 @@ impl Console {
         if let Some(message) = loaded.err().map(|e| e.to_string()).or(message) {
             servers.fail(message);
         }
+        self.enter(true)?;
         repaint(&mut self.terminal)?;
         loop {
             self.show("acp-cli", |frame| servers.draw(frame))?;
@@ -204,7 +240,7 @@ impl Console {
                 biased;
                 _ = self.hangup.recv() => return Ok(None),
                 _ = self.terminate.recv() => return Ok(None),
-                event = self.keys.events.recv() => match event {
+                event = self.input.events.recv() => match event {
                     Some(event) => event?,
                     None => return Ok(None),
                 },
@@ -238,10 +274,26 @@ impl Console {
     /// If the terminal fails.
     pub async fn run(&mut self, connection: Connection, settings: Settings) -> io::Result<Outcome> {
         let Connection { requests, mut events } = connection;
-        let options = Options { files: settings.files.is_some(), servers: settings.servers };
+        let Settings { files, servers, vim, keys, history } = settings;
+        let prompts = history.as_ref().map(History::load).transpose();
+        let options = Options {
+            files: files.is_some(),
+            servers,
+            images: true,
+            vim,
+            keys,
+            history: prompts.as_ref().ok().cloned().flatten().unwrap_or_default(),
+        };
         let mut app = App::new(self.theme, options, Instant::now());
-        repaint(&mut self.terminal)?;
-        let result = self.session(&mut app, &requests, &mut events, settings.files).await;
+        if let Err(e) = prompts {
+            app.toast(format!("Earlier prompts cannot be read: {e}"), Instant::now());
+        }
+        self.enter(self.place.is_none())?;
+        if self.place.is_none() {
+            repaint(&mut self.terminal)?;
+        }
+        let result = self.session(&mut app, &requests, &mut events, files, history.as_ref()).await;
+        self.finish(&mut app)?;
         drop(requests);
         self.ending.push(tokio::spawn(async move { while events.recv().await.is_some() {} }));
         let client = app.client();
@@ -259,8 +311,10 @@ impl Console {
         requests: &mpsc::Sender<Request>,
         events: &mut mpsc::Receiver<Envelope>,
         mut root: Option<PathBuf>,
+        history: Option<&History>,
     ) -> io::Result<bool> {
         let (found, mut files) = mpsc::channel(1);
+        let (pasted, mut images) = mpsc::channel(1);
         let (mut typed, mut batch) = (Vec::with_capacity(BATCH), Vec::with_capacity(BATCH));
         let mut connected = true;
         let (mut drawn, mut due) = (Instant::now(), Some(Instant::now()));
@@ -268,8 +322,7 @@ impl Console {
             let now = Instant::now();
             if due.is_some_and(|at| at <= now) {
                 app.tick(now);
-                let title = app.title();
-                self.show(&title, |frame| app.draw(frame, now))?;
+                self.show_app(app, now)?;
                 (drawn, due) = (now, app.wake(now));
             }
             let sleep = async {
@@ -283,7 +336,7 @@ impl Console {
                 biased;
                 _ = self.hangup.recv() => return Ok(false),
                 _ = self.terminate.recv() => return Ok(false),
-                count = self.keys.events.recv_many(&mut typed, BATCH) => {
+                count = self.input.events.recv_many(&mut typed, BATCH) => {
                     if count == 0 {
                         return Ok(false);
                     }
@@ -307,6 +360,10 @@ impl Console {
                     app.files(list);
                     due = Some(Instant::now());
                 }
+                Some(image) = images.recv() => {
+                    app.attach(image, Instant::now());
+                    due = Some(Instant::now());
+                }
                 () = sleep => {}
             }
             for effect in effects {
@@ -320,6 +377,16 @@ impl Console {
                             std::thread::spawn(move || found.blocking_send(list_files(&root)));
                         }
                     }
+                    Effect::PasteImage => {
+                        let pasted = pasted.clone();
+                        // Nobody wants a second one if this one is on its way.
+                        tokio::spawn(async move { pasted.try_send(clipboard().await) });
+                    }
+                    Effect::Remember(prompt) => {
+                        if let Some(Err(e)) = history.map(|h| h.add(&prompt)) {
+                            app.toast(format!("The prompt was not kept: {e}"), Instant::now());
+                        }
+                    }
                     effect => {
                         if let Some(Effect::Send(request)) = self.carry_out(effect, app).await? {
                             // The backend is gone if this fails, and then it has said so.
@@ -329,6 +396,70 @@ impl Console {
                 }
             }
         }
+    }
+
+    /// Show the alternate screen, or the usual one with the interface at its end.
+    fn enter(&mut self, full: bool) -> io::Result<()> {
+        if FULL.load(Ordering::Relaxed) == full {
+            return Ok(());
+        }
+        Screen::full(full)?;
+        let viewport = match &mut self.place {
+            Some(place) if !full => {
+                // It has to make room again.
+                place.height = 0;
+                Viewport::Fixed(Rect::new(0, place.top, place.size.0, 1))
+            }
+            _ => Viewport::Fullscreen,
+        };
+        self.terminal = terminal(viewport)?;
+        if full { repaint(&mut self.terminal) } else { Ok(()) }
+    }
+
+    fn show_app(&mut self, app: &mut App, now: Instant) -> io::Result<()> {
+        let title = app.title();
+        let size = self.terminal.size()?;
+        if self.place.is_some() {
+            app.inline(size.height);
+        }
+        self.enter(self.place.is_none() || app.is_full())?;
+        if let Some(place) = self.place.as_mut().filter(|_| !app.is_full()) {
+            let out = self.terminal.backend_mut();
+            queue!(out, BeginSynchronizedUpdate)?;
+            let size = (size.width, size.height);
+            let lost = place.size != size;
+            if lost {
+                place.clear(out, size)?;
+                app.reprint();
+            }
+            let mut rows = app.finished(size.0, false);
+            if lost {
+                // The rest is still above.
+                rows.drain(..rows.len().saturating_sub(usize::from(size.1)));
+            }
+            let height = app.wanted(size.0, now);
+            if !rows.is_empty() || height != place.height {
+                let area = place.make_room(out, &rows, height, self.theme.links)?;
+                // A narrower terminal is first cleared from its start.
+                self.terminal.resize(Rect { width: size.0, ..area })?;
+                self.terminal.resize(area)?;
+            }
+        }
+        self.show(&title, |frame| app.draw(frame, now))
+    }
+
+    /// Leave a connection. Without a screen of its own what it showed stays in the terminal.
+    fn finish(&mut self, app: &mut App) -> io::Result<()> {
+        if self.place.is_none() {
+            return Ok(());
+        }
+        self.enter(false)?;
+        let Some(place) = &mut self.place else { return Ok(()) };
+        let rows = app.finished(place.size.0, true);
+        let out = self.terminal.backend_mut();
+        place.make_room(out, &rows, 1, self.theme.links)?;
+        place.leave(out)?;
+        Write::flush(out)
     }
 
     fn show(&mut self, title: &str, draw: impl FnOnce(&mut Frame)) -> io::Result<()> {
@@ -346,7 +477,15 @@ impl Console {
         match effect {
             Effect::Copy(text) => copy(&text, self.terminal.backend_mut())?,
             Effect::Notify(_) => execute!(self.terminal.backend_mut(), Print('\x07'))?,
-            Effect::Repaint => repaint(&mut self.terminal)?,
+            Effect::Repaint => match &mut self.place {
+                // As if the terminal had another size.
+                Some(place) if !app.is_full() => place.size = (0, 0),
+                _ => repaint(&mut self.terminal)?,
+            },
+            Effect::Attach { path, text } => match Image::load(&path) {
+                Ok(image) => app.attach(Some(image), Instant::now()),
+                Err(_) => app.insert(&text),
+            },
             Effect::Edit(text) => {
                 let edited = self.lend(move || edit(&text)).await?;
                 app.edited(edited.ok().flatten().as_deref(), Instant::now());
@@ -363,21 +502,42 @@ impl Console {
                     app.toast("No browser here. The address is copied", Instant::now());
                 }
             }
-            effect @ (Effect::Send(_) | Effect::ListFiles | Effect::Servers | Effect::Quit) => return Ok(Some(effect)),
+            effect @ (Effect::Send(_)
+            | Effect::ListFiles
+            | Effect::PasteImage
+            | Effect::Remember(_)
+            | Effect::Servers
+            | Effect::Quit) => return Ok(Some(effect)),
         }
         Ok(None)
     }
 
     /// Let another program have the terminal. It must be the only one that reads it.
     async fn lend<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
-        self.keys.stop().await;
+        self.input.stop().await;
+        if let Some(place) = &mut self.place {
+            place.leave(self.terminal.backend_mut())?;
+            Write::flush(self.terminal.backend_mut())?;
+        }
         drop(self.screen.take());
         let result = tokio::task::spawn_blocking(work).await;
         self.screen = Some(Screen::open()?);
-        self.keys = Keys::read();
-        repaint(&mut self.terminal)?;
+        if self.place.is_some() {
+            // The program may have written something.
+            self.place = Some(Place::find(&mut stdout())?);
+        }
+        self.enter(self.place.is_none())?;
+        self.input = Input::read();
+        if self.place.is_none() {
+            repaint(&mut self.terminal)?;
+        }
         result.map_err(io::Error::other)
     }
+}
+
+fn terminal(viewport: Viewport) -> io::Result<Screenful> {
+    let backend = CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout()));
+    Terminal::with_options(backend, TerminalOptions { viewport })
 }
 
 /// Draw everything with the next frame. `Terminal::clear` would ask the terminal for its cursor and fail without an answer.
@@ -407,6 +567,33 @@ fn copy(text: &str, terminal: &mut impl Write) -> io::Result<()> {
         return child.wait().map(drop);
     }
     execute!(terminal, Print(format_args!("\x1b]52;c;{}\x07", BASE64_STANDARD.encode(text))))
+}
+
+/// The image in the clipboard of this machine.
+async fn clipboard() -> Option<Image> {
+    let commands: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["osascript", "-e", "get the clipboard as «class PNGf»"]]
+    } else {
+        &[&["wl-paste", "-t", "image/png"], &["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]]
+    };
+    for command in commands {
+        let mut program = tokio::process::Command::new(command[0]);
+        program.args(&command[1..]).stdin(Stdio::null()).kill_on_drop(true);
+        let Ok(Ok(output)) = tokio::time::timeout(CLIPBOARD, program.output()).await else { continue };
+        let bytes = if cfg!(target_os = "macos") { from_script(&output.stdout) } else { Some(output.stdout) };
+        if let Some(image) = bytes.and_then(|b| Image::new(&b).ok()) {
+            return Some(image);
+        }
+    }
+    None
+}
+
+/// The bytes in `«data PNGf89504E47…»`.
+fn from_script(output: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(output).ok()?;
+    let digits = text.split_once("PNGf")?.1.split_once('»')?.0;
+    let byte = |pair: &[u8]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
+    digits.as_bytes().chunks(2).map(byte).collect()
 }
 
 /// Run a program in the terminal and return whether it succeeded.

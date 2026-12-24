@@ -130,6 +130,15 @@ impl Mapper {
                 let text = n.description.map_or(n.title.clone(), |d| format!("{}\n{d}", n.title));
                 vec![self.notice(level, text)]
             }
+            U::CursorUpdate(c) => vec![Event::Checkpoint {
+                id: c.cursor_id.0.to_string(),
+                place: c.anchor.as_ref().and_then(place),
+                rewind: match c.capabilities {
+                    MaybeUndefined::Undefined => None,
+                    capabilities => Some(capabilities.take().is_some_and(|c| c.rewind.is_some())),
+                },
+            }],
+            U::SessionRewound(r) => vec![Event::Rewound { checkpoint: r.cursor_id.0.to_string() }],
             U::CompactionUpdate(c) => compaction(&c),
             U::SubagentUpdate(s) => {
                 child = Some(SessionId(s.session_id.0.to_string()));
@@ -527,8 +536,31 @@ fn select_values(options: &schema::SessionConfigSelectOptions) -> Vec<SettingVal
     }
 }
 
+/// The entry next to a cursor, and whether the cursor is behind it. `None` if we do not know the kind of place.
+fn place(anchor: &schema::CursorAnchor) -> Option<(ItemId, bool)> {
+    use schema::CursorAnchor as A;
+
+    let (item, position) = match anchor {
+        A::UserMessage(m) | A::SessionMessage(m) => (message(Role::User, &m.message_id), &m.position),
+        A::AgentMessage(m) => (message(Role::Assistant, &m.message_id), &m.position),
+        A::AgentThought(m) => (message(Role::Thought, &m.message_id), &m.position),
+        A::ToolCall(t) => (tool_id(&t.tool_call_id), &t.position),
+        A::Compaction(c) => (compaction_id(&c.compaction_id), &c.position),
+        _ => return None,
+    };
+    match position {
+        schema::CursorAnchorPosition::Before => Some((item, false)),
+        schema::CursorAnchorPosition::After => Some((item, true)),
+        _ => None,
+    }
+}
+
+fn compaction_id(id: &schema::CompactionId) -> ItemId {
+    ItemId(format!("compaction:{}", id.0))
+}
+
 fn compaction(update: &schema::CompactionUpdate) -> Vec<Event> {
-    let id = ItemId(format!("compaction:{}", update.compaction_id.0));
+    let id = compaction_id(&update.compaction_id);
     let (level, text) = match update.status.value() {
         Some(schema::CompactionStatus::Completed) => (Level::Info, "The context was compacted".to_owned()),
         Some(schema::CompactionStatus::Failed) => {

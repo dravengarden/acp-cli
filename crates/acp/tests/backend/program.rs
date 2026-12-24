@@ -3,7 +3,7 @@
 use acp_cli_acp::{Agent, Place, Start};
 use acp_cli_core::backend::Backend;
 use acp_cli_core::model::{
-    Activity, Answer, FieldKind, FieldValue, Item, Link, SessionEntry, Stop, ToolCall, ToolContent, ToolKind,
+    Activity, Answer, FieldKind, FieldValue, Image, Item, Link, SessionEntry, Stop, ToolCall, ToolContent, ToolKind,
     ToolStatus,
 };
 use acp_cli_core::state::{Client, Delivery, Session};
@@ -288,4 +288,90 @@ async fn an_unfinished_history_is_marked() {
     let mut b = Bench::start(home.path(), Start::Find(id), &["--no-replay-end"]);
     b.ready().await;
     assert!(texts_have(&b.client, "did not say that this history is complete"));
+}
+
+#[tokio::test]
+async fn an_image_goes_with_a_prompt() {
+    let home = home();
+    let mut b = Bench::start(home.path(), Start::New, &[]);
+    b.ready().await;
+    let request = b.client.prompt("look", vec![Image { media: "image/png".into(), data: "AAEC".into() }]);
+    b.send(request).await;
+    b.until("the end", |c| c.outbox().is_empty() && stopped(c).is_some()).await;
+    assert_eq!(texts(session(&b.client)), ["user: look[image: image/png]", "I see \"image/png\" of 3 bytes"]);
+}
+
+#[tokio::test]
+async fn sessions_are_renamed_and_deleted() {
+    let home = home();
+    let mut b = Bench::start(home.path(), Start::New, &[]);
+    b.ready().await;
+    b.turn("hello").await;
+    let first = session(&b.client).id.clone();
+    let request = b.client.rename(&first, " A better name ");
+    b.send(request).await;
+    b.until("the list", |c| c.sessions().is_some()).await;
+    assert_eq!(b.client.sessions().unwrap()[0].title.as_deref(), Some("A better name"));
+    assert_eq!(session(&b.client).title.as_deref(), Some("A better name"));
+    let request = b.client.rename(&first, "bad");
+    b.send(request).await;
+    b.until("the list", |c| c.sessions().is_some()).await;
+    assert_eq!(b.client.complaint(), Some("The title stays: This title is bad"));
+
+    assert!(b.client.delete(&first).is_none(), "it is open");
+    let request = b.client.open_session(None);
+    b.send(request).await;
+    b.until("another session", |c| c.is_ready() && session(c).id != first).await;
+    let request = b.client.delete(&first);
+    b.send(request).await;
+    b.until("the list", |c| c.sessions().is_some()).await;
+    assert!(b.client.sessions().unwrap().iter().all(|s| s.id != first) && b.client.complaint().is_none());
+}
+
+#[tokio::test]
+async fn a_session_goes_on_as_two() {
+    let home = home();
+    let mut b = Bench::start(home.path(), Start::New, &[]);
+    b.ready().await;
+    b.turn("hello").await;
+    let first = session(&b.client).id.clone();
+    let request = b.client.fork();
+    b.send(request).await;
+    b.until("the copy", |c| c.is_ready() && session(c).id != first).await;
+    let shared = ["user: hello", "thought: Hm.", "You said **hello**."];
+    assert_eq!(texts(session(&b.client)), shared);
+    b.turn("more").await;
+    assert_eq!(texts(session(&b.client)).len(), 6);
+    drop(b);
+    let mut b = Bench::start(home.path(), Start::Find(first), &[]);
+    b.ready().await;
+    assert_eq!(texts(session(&b.client)), shared);
+}
+
+#[tokio::test]
+async fn a_session_goes_back() {
+    let home = home();
+    let mut b = Bench::start(home.path(), Start::New, &[]);
+    b.ready().await;
+    for text in ["one", "two", "three"] {
+        b.turn(text).await;
+    }
+    let rewinds = session(&b.client).rewinds();
+    assert_eq!(rewinds.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["three", "two", "one"]);
+    let request = b.client.rewind(&rewinds[1].0);
+    b.send(request).await;
+    b.until("the past", |c| session(c).transcript.len() == 3).await;
+    assert_eq!(session(&b.client).rewinds(), rewinds[2..]);
+    b.turn("four").await;
+    // The agent has forgotten it, too.
+    let request = b.client.rewind(&rewinds[0].0);
+    b.send(request).await;
+    b.until("a refusal", |c| c.complaint().is_some()).await;
+    let id = session(&b.client).id.clone();
+    drop(b);
+    let mut b = Bench::start(home.path(), Start::Find(id), &[]);
+    b.ready().await;
+    let texts = texts(session(&b.client));
+    assert!(texts.len() == 6 && texts[3] == "user: four", "{texts:?}");
+    assert_eq!(session(&b.client).rewinds().len(), 2);
 }

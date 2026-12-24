@@ -12,9 +12,9 @@ use std::time::Duration;
 use acp_cli_acp::{Agent, Place, Remote, Start};
 use acp_cli_core::backend::Backend;
 use acp_cli_core::demo::Demo;
-use acp_cli_core::model::SessionId;
-use acp_cli_core::servers::{Catalog, Server, Store, Target, now};
-use acp_cli_tui::{Background, Console, Settings};
+use acp_cli_core::model::{Image, SessionId};
+use acp_cli_core::servers::{Catalog, Interface, Server, Store, Target, now};
+use acp_cli_tui::{Background, Console, Keys, Settings};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -40,6 +40,9 @@ struct Open {
     /// Colors for a dark or a light background. The terminal is asked by default
     #[arg(long, global = true, value_enum)]
     theme: Option<Mode>,
+    /// Stay in the usual screen of the terminal, so that the conversation is in its scrollback
+    #[arg(long, global = true)]
+    inline: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -55,7 +58,7 @@ enum Command {
         #[command(subcommand)]
         command: ServersCommand,
     },
-    /// Look at the sessions of a server
+    /// Look at the sessions of a server, and change them
     Sessions {
         #[command(subcommand)]
         command: SessionsCommand,
@@ -71,6 +74,9 @@ enum Command {
         /// Change a setting first, such as `model=fast`
         #[arg(long = "set", value_name = "SETTING=VALUE", value_parser = setting)]
         settings: Vec<(String, String)>,
+        /// Add an image. Can be used several times
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
         /// Allow what the agent asks permission for. Without this it is refused
         #[arg(long)]
         allow: bool,
@@ -128,6 +134,21 @@ enum SessionsCommand {
         #[arg(short, long)]
         server: Option<String>,
     },
+    /// Give one another title
+    Rename {
+        /// The saved server. The default one if it is missing
+        #[arg(short, long)]
+        server: Option<String>,
+        session: String,
+        title: String,
+    },
+    /// Delete one on the server, for good
+    Delete {
+        /// The saved server. The default one if it is missing
+        #[arg(short, long)]
+        server: Option<String>,
+        session: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -147,21 +168,35 @@ fn start(arguments: Arguments) -> io::Result<ExitCode> {
     let result = match command {
         None => runtime.block_on(interactive(open)),
         Some(Command::Demo { history, pace }) => runtime.block_on(async {
-            let mut console = console(open.theme)?;
+            let interface = Store::of_user()?.interface()?;
+            let settings = Settings { files: std::env::current_dir().ok(), history: None, ..settings(&interface)? };
+            let mut console = console(open.theme, open.inline || interface.inline)?;
             let demo = Demo { history, pace: Duration::from_millis(pace) };
-            let settings = Settings { files: std::env::current_dir().ok(), servers: false };
             let result = console.run(demo.connect(), settings).await;
             console.close().await;
             result.map(drop)
         }),
         Some(Command::Servers { command }) => servers(command, &runtime),
-        Some(Command::Sessions { command: SessionsCommand::List { server } }) => {
-            runtime.block_on(headless::sessions(named(server, Start::Choose, None)?))
-        }
-        Some(Command::Run { server, resume, settings, allow, json, log, prompt }) => {
+        Some(Command::Sessions { command }) => runtime.block_on(async {
+            match command {
+                SessionsCommand::List { server } => headless::sessions(named(server, Start::Choose, None)?).await,
+                SessionsCommand::Rename { server, session, title } => {
+                    let agent = named(server, Start::Choose, None)?;
+                    headless::change(agent, |c| c.rename(&SessionId(session), &title)).await
+                }
+                SessionsCommand::Delete { server, session } => {
+                    let agent = named(server, Start::Choose, None)?;
+                    headless::change(agent, |c| c.delete(&SessionId(session))).await
+                }
+            }
+        }),
+        Some(Command::Run { server, resume, settings, images, allow, json, log, prompt }) => {
             let start = resume.map_or(Start::New, |id| Start::Find(SessionId(id)));
             let agent = named(server, start, log)?;
-            let job = run::Job { prompt: written(prompt)?, settings, allow, json };
+            let load =
+                |path: &PathBuf| Image::load(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())));
+            let images = images.iter().map(load).collect::<io::Result<_>>()?;
+            let job = run::Job { prompt: written(prompt)?, images, settings, allow, json };
             runtime.block_on(run::run(agent, &job)).map(|c| code = c)
         }
     };
@@ -197,14 +232,30 @@ fn named(server: Option<String>, start: Start, log: Option<PathBuf>) -> io::Resu
     agent(&store, find(&catalog, &name)?, start, log)
 }
 
-fn console(theme: Option<Mode>) -> io::Result<Console> {
+/// What the user has configured, with their prompts.
+fn settings(interface: &Interface) -> io::Result<Settings> {
+    let store = Store::of_user()?;
+    let wrong = |e| io::Error::other(format!("{}: {e}", store.config_file().display()));
+    Ok(Settings {
+        files: None,
+        servers: false,
+        vim: interface.vim,
+        keys: Keys::new(&interface.keys).map_err(wrong)?,
+        history: (!interface.forget_prompts).then(|| store.history()),
+    })
+}
+
+fn console(theme: Option<Mode>, inline: bool) -> io::Result<Console> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("this needs a terminal"));
     }
-    Console::open(theme.map(|mode| match mode {
-        Mode::Dark => Background::Dark,
-        Mode::Light => Background::Light,
-    }))
+    Console::open(
+        theme.map(|mode| match mode {
+            Mode::Dark => Background::Dark,
+            Mode::Light => Background::Light,
+        }),
+        inline,
+    )
 }
 
 async fn interactive(open: Open) -> io::Result<()> {
@@ -219,8 +270,10 @@ async fn interactive(open: Open) -> io::Result<()> {
         Some(None) => Start::Choose,
         Some(Some(id)) => Start::Find(SessionId(id)),
     };
+    let interface = store.interface()?;
+    let settings = settings(&interface)?;
     let mut message = None;
-    let mut console = console(open.theme)?;
+    let mut console = console(open.theme, open.inline || interface.inline)?;
     let result = loop {
         let server = match next.take() {
             Some(server) => server,
@@ -242,7 +295,7 @@ async fn interactive(open: Open) -> io::Result<()> {
         // These are hints for the list, not worth stopping for.
         let _ = store.note(&server.name, |n| n.used = Some(now()));
         let is_local = matches!(agent.place, Place::Program(_));
-        let settings = Settings { files: is_local.then(|| agent.cwd.clone()), servers: true };
+        let settings = Settings { files: is_local.then(|| agent.cwd.clone()), servers: true, ..settings.clone() };
         match console.run(agent.connect(), settings).await {
             Ok(outcome) => {
                 let _ =

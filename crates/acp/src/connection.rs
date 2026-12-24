@@ -126,6 +126,11 @@ enum Incoming {
     Listed(Result<Vec<SessionEntry>, Error>),
     Prompted(SubmissionId, Result<schema::PromptResponse, Error>),
     Set(Result<schema::SetSessionConfigOptionResponse, Error>),
+    Renamed(SessionId, Result<schema::SetSessionTitleResponse, Error>),
+    Deleted(Result<schema::DeleteSessionResponse, Error>),
+    Forked(Result<schema::ForkSessionResponse, Error>),
+    /// What the user wanted did not happen.
+    Refused(&'static str, Error),
 }
 
 type Events = mpsc::Sender<Incoming>;
@@ -512,7 +517,8 @@ impl Driver<'_> {
                 schema::ElicitationCapabilities::new()
                     .form(schema::ElicitationFormCapabilities::new())
                     .url(schema::ElicitationUrlCapabilities::new()),
-            );
+            )
+            .session(schema::ClientSessionCapabilities::new().rewind(schema::SessionRewindCapabilities::new()));
         let request = schema::InitializeRequest::new(ProtocolVersion::V2, info).capabilities(capabilities);
         let events = self.events.clone();
         let sent = self.agent.send_initialize(request).on_receiving_result(async move |result| {
@@ -552,7 +558,16 @@ impl Driver<'_> {
             Place::Program(_) => (true, !self.methods.is_empty()),
             Place::Remote(remote) => (false, !self.methods.is_empty() || remote.credentials.source().is_none()),
         };
-        let capabilities = Capabilities { keeps_submissions, local, login };
+        let session = response.capabilities.session.unwrap_or_default();
+        let capabilities = Capabilities {
+            keeps_submissions,
+            local,
+            login,
+            images: session.prompt.is_some_and(|p| p.image.is_some()),
+            rename: session.title.is_some(),
+            delete: session.delete.is_some(),
+            fork: session.fork.is_some(),
+        };
         self.tell(None, Event::Hello { server: self.config.name.clone(), capabilities }).await?;
         if response.capabilities.auth.is_some_and(|a| a.status.is_some()) {
             self.call(schema::AuthStatusRequest::new(), Incoming::Status)
@@ -875,11 +890,41 @@ impl Driver<'_> {
                 }
                 None => Ok(()),
             },
+            Incoming::Renamed(id, Ok(response)) => {
+                if self.root.as_ref() == Some(&id) {
+                    self.tell(Some(id), Event::Title { title: Some(response.title) }).await?;
+                }
+                self.changed("", None).await
+            }
+            Incoming::Renamed(_, Err(e)) => self.changed("The title stays", Some(e)).await,
+            Incoming::Deleted(result) => self.changed("The session was not deleted", result.err()).await,
+            Incoming::Forked(Ok(response)) => {
+                let cwd = self.root.as_ref().map(|id| self.mapper.cwd(id).to_owned()).unwrap_or_default();
+                let id = SessionId(response.session_id.0.to_string());
+                self.course.open = None;
+                Err(End::Again(Start::Resume(SessionEntry { id, title: None, cwd, updated: None })))
+            }
+            Incoming::Forked(Err(e)) => self.complain("The session cannot be copied", &e).await,
+            Incoming::Refused(what, e) => self.complain(what, &e).await,
             Incoming::Set(Err(e)) => {
                 let notice = self.mapper.notice(Level::Error, format!("The setting stays: {}", explain(&e)));
                 self.tell(self.root.clone(), notice).await
             }
         }
+    }
+
+    /// Something about the list of sessions was changed, or was not.
+    async fn changed(&mut self, what: &str, error: Option<Error>) -> Step {
+        if let Some(e) = error {
+            self.complain(what, &e).await?;
+        }
+        self.list();
+        Ok(())
+    }
+
+    async fn complain(&mut self, what: &str, error: &Error) -> Step {
+        let notice = self.mapper.notice(Level::Error, format!("{what}: {}", explain(error)));
+        self.tell(None, notice).await
     }
 
     async fn update(&mut self, n: schema::UpdateSessionNotification) -> Step {
@@ -938,14 +983,20 @@ impl Driver<'_> {
         }
         let root = self.root.clone().filter(|_| self.phase == Phase::Open);
         match (request.action, root) {
-            (Action::Prompt { submission, text }, Some(id)) => {
+            (Action::Prompt { submission, text, images }, Some(id)) => {
                 if self.course.open.is_none() {
                     // From now on there is something to come back to.
                     let cwd = self.mapper.cwd(&id).to_owned();
                     self.course.open = Some(SessionEntry { id: id.clone(), title: None, cwd, updated: None });
                 }
                 let key = schema::IdempotencyKey::new(submission.0.as_str()).ok();
-                let request = schema::PromptRequest::new(id.0.as_str(), vec![text.into()]).idempotency_key(key);
+                let mut content = vec![schema::ContentBlock::from(text)];
+                content.extend(
+                    images
+                        .into_iter()
+                        .map(|i| schema::ContentBlock::Image(schema::ImageContent::new(i.data, i.media.as_str()))),
+                );
+                let request = schema::PromptRequest::new(id.0.as_str(), content).idempotency_key(key);
                 self.call(request, move |r| Incoming::Prompted(submission, r))
             }
             (Action::Cancel, Some(id)) => {
@@ -961,6 +1012,18 @@ impl Driver<'_> {
                 let value = self.mapper.setting_value(&id, &setting, &value);
                 let request = schema::SetSessionConfigOptionRequest::new(id.0.as_str(), setting, value);
                 self.call(request, Incoming::Set)
+            }
+            (Action::Fork, Some(id)) => {
+                let request = schema::ForkSessionRequest::new(id.0.as_str(), PathBuf::from(self.mapper.cwd(&id)));
+                self.call(request, Incoming::Forked)
+            }
+            (Action::Rewind { checkpoint }, Some(id)) => self.rewind(&id, &checkpoint),
+            (Action::Rename { session, title }, _) => {
+                let request = schema::SetSessionTitleRequest::new(session.0.as_str(), title);
+                self.call(request, move |r| Incoming::Renamed(session, r))
+            }
+            (Action::Delete { session }, _) => {
+                self.call(schema::DeleteSessionRequest::new(session.0.as_str()), Incoming::Deleted)
             }
             (Action::Answer { question, answer }, _) => match self.asked.get(&question) {
                 Some((_, Asked::Login)) => {
@@ -1004,8 +1067,25 @@ impl Driver<'_> {
             (Action::Prompt { submission, .. }, None) => {
                 refuse(self.port, self.generation, request.session, submission).await
             }
-            (Action::Reconnect | Action::Cancel | Action::Set { .. }, _) => Ok(()),
+            (Action::Reconnect | Action::Cancel | Action::Set { .. } | Action::Fork | Action::Rewind { .. }, _) => {
+                Ok(())
+            }
         }
+    }
+
+    fn rewind(&self, session: &SessionId, checkpoint: &str) -> Step {
+        let request = schema::RewindSessionRequest::new(session.0.as_str(), checkpoint);
+        let events = self.events.clone();
+        let sent = self.agent.prepare_request(request).on_receiving_result(async move |result| {
+            // The agent says what has changed in an update.
+            if let Err(e) = result
+                && !agent_client_protocol::is_incoming_transport_closed(&e)
+            {
+                let _ = events.send(Incoming::Refused("The session stays as it is", e)).await;
+            }
+            Ok(())
+        });
+        sent.map_err(|e| failed(&explain(&e)))
     }
 
     /// Answer the agent, and take the question away.

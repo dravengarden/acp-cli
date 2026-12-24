@@ -21,6 +21,8 @@ struct Agent {
     count: u64,
     cancelled: bool,
     model: String,
+    /// The client understands that a session goes back.
+    rewinds: bool,
 }
 
 fn main() {
@@ -41,6 +43,7 @@ fn main() {
         count: 0,
         cancelled: false,
         model: "fast".into(),
+        rewinds: false,
     };
     while let Some(message) = agent.waiting.pop_front().or_else(|| agent.read()) {
         agent.answer(&message);
@@ -141,7 +144,9 @@ impl Agent {
                 } else {
                     json!([])
                 };
-                let keeps = json!({"_meta": {"skymote/keepsPrompts": self.has("--keeps-prompts")}});
+                self.rewinds = params["capabilities"]["session"]["rewind"].is_object();
+                let keeps = json!({"_meta": {"skymote/keepsPrompts": self.has("--keeps-prompts")},
+                    "prompt": {"image": {}}, "title": {}, "delete": {}, "fork": {}});
                 respond(
                     request,
                     &json!({"protocolVersion": 2, "info": {"name": "scripted", "version": "1"},
@@ -169,8 +174,9 @@ impl Agent {
                 for entry in std::fs::read_dir(".").unwrap() {
                     let name = entry.unwrap().file_name().into_string().unwrap();
                     if let Some(id) = name.strip_suffix(".session") {
+                        let title = std::fs::read_to_string(format!("{id}.title"));
                         sessions.push(json!({"sessionId": id, "cwd": std::env::current_dir().unwrap(),
-                            "title": format!("Title of {id}"), "updatedAt": "2026-12-24T02:43:37.800Z"}));
+                            "title": title.unwrap_or_else(|_| format!("Title of {id}")), "updatedAt": "2026-12-24T02:43:37.800Z"}));
                     }
                 }
                 respond(request, &json!({"sessions": sessions}));
@@ -185,6 +191,27 @@ impl Agent {
                 respond(request, &json!({"configOptions": self.options()}));
             }
             "session/prompt" => self.prompt(request),
+            "session/set_title" => {
+                let title = params["title"].as_str().unwrap().trim();
+                if title == "bad" {
+                    return refuse(request, -32602, "This title is bad");
+                }
+                std::fs::write(format!("{}.title", params["sessionId"].as_str().unwrap()), title).unwrap();
+                respond(request, &json!({"title": title}));
+            }
+            "session/delete" => {
+                match std::fs::remove_file(format!("{}.session", params["sessionId"].as_str().unwrap())) {
+                    Ok(()) => respond(request, &json!({})),
+                    Err(_) => refuse(request, -32002, "Session not found"),
+                }
+            }
+            "session/fork" => {
+                let from = params["sessionId"].as_str().unwrap();
+                let id = self.name("fork");
+                std::fs::copy(format!("{from}.session"), format!("{id}.session")).unwrap();
+                respond(request, &json!({"sessionId": id}));
+            }
+            "session/rewind" => self.rewind(request),
             _ if request.get("id").is_some() => refuse(request, -32601, "Method not found"),
             _ => {}
         }
@@ -213,6 +240,21 @@ impl Agent {
         respond(request, &json!({"configOptions": self.options()}));
     }
 
+    /// The history up to the message that the cursor is before.
+    fn rewind(&mut self, request: &Value) {
+        let cursor = request["params"]["cursorId"].as_str().unwrap();
+        let message = cursor.strip_prefix("before-").unwrap();
+        let history = std::fs::read_to_string(self.file()).unwrap();
+        let kept: Vec<&str> = history.lines().take_while(|l| !l.contains(&format!("\"{message}\""))).collect();
+        if kept.len() == history.lines().count() {
+            return refuse(request, -32602, "There is no such cursor");
+        }
+        std::fs::write(self.file(), kept.iter().fold(String::new(), |all, line| all + line + "\n")).unwrap();
+        send(&json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": self.session, "update": {"sessionUpdate": "session_rewound", "cursorId": cursor}}}));
+        respond(request, &json!({}));
+    }
+
     fn prompt(&mut self, request: &Value) {
         let text = request["params"]["prompt"][0]["text"].as_str().unwrap().to_owned();
         let message = self.name("message");
@@ -227,7 +269,12 @@ impl Agent {
             std::fs::write(key, &message).unwrap();
         }
         self.update(&json!({"sessionUpdate": "user_message", "messageId": message,
-            "content": [{"type": "text", "text": text}]}));
+            "content": request["params"]["prompt"]}));
+        if self.rewinds {
+            self.update(&json!({"sessionUpdate": "cursor_update", "cursorId": format!("before-{message}"),
+                "anchor": {"type": "user_message", "messageId": message, "position": "before"},
+                "capabilities": {"rewind": {}}}));
+        }
         if text == "crash" {
             eprintln!("the disk is on fire");
             std::process::exit(3);
@@ -242,6 +289,11 @@ impl Agent {
             "withdraw" => self.withdraw(),
             "odd" => self.odd(),
             "child" => self.child(),
+            text if text.starts_with("look") => {
+                let image = &request["params"]["prompt"][1];
+                let bytes = BASE64_STANDARD.decode(image["data"].as_str().unwrap()).unwrap().len();
+                self.say("agent_message_chunk", "seen", &format!("I see {} of {bytes} bytes", image["mimeType"]));
+            }
             "wait" => {
                 self.say("agent_message_chunk", "waiting", "I wait");
                 while !self.cancelled {

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use crate::credentials::{Secret, Vault, origin};
+use crate::history::History;
 
 const CONFIG: &str = "config.toml";
 const NOTES: &str = "servers.json";
@@ -133,6 +134,19 @@ impl Catalog {
     }
 }
 
+/// How the user wants the interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Interface {
+    /// Keys as in Vim where prompts are written.
+    pub vim: bool,
+    /// Stay in the usual screen of the terminal.
+    pub inline: bool,
+    /// Do not write prompts to a file.
+    pub forget_prompts: bool,
+    /// Keys for what the interface can do, both by their names. The interface knows which there are.
+    pub keys: BTreeMap<String, Vec<String>>,
+}
+
 /// The files.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -183,6 +197,47 @@ impl Store {
         servers.sort_by_key(|(_, n)| std::cmp::Reverse(n.used));
         let default = document.get("default_server").and_then(Item::as_str).map(str::to_owned);
         Ok(Catalog { servers, default })
+    }
+
+    /// The table `interface` of the configuration.
+    ///
+    /// # Errors
+    /// If it cannot be read or has something that is not known. The text names the file.
+    pub fn interface(&self) -> io::Result<Interface> {
+        let document = self.read_config()?;
+        let mut interface = Interface::default();
+        let Some(table) = document.get("interface") else { return Ok(interface) };
+        let table = table.as_table_like().ok_or_else(|| self.wrong("`interface` is not a table"))?;
+        let switch = |name: &str, item: &Item| {
+            item.as_bool().ok_or_else(|| self.wrong(&format!("`interface.{name}` is neither true nor false")))
+        };
+        for (name, item) in table.iter() {
+            match name {
+                "vim" => interface.vim = switch(name, item)?,
+                "inline" => interface.inline = switch(name, item)?,
+                "save_prompts" => interface.forget_prompts = !switch(name, item)?,
+                "keys" => {
+                    let keys = item.as_table_like().ok_or_else(|| self.wrong("`interface.keys` is not a table"))?;
+                    for (action, item) in keys.iter() {
+                        let one = item.as_str().map(|key| vec![key.to_owned()]);
+                        // An empty list takes the key away.
+                        let none = item.as_array().filter(|a| a.is_empty()).map(|_| Vec::new());
+                        let keys = one.or(none).or_else(|| words(item)).ok_or_else(|| {
+                            self.wrong(&format!("`interface.keys.{action}` is neither a key nor a list of keys"))
+                        })?;
+                        interface.keys.insert(action.to_owned(), keys);
+                    }
+                }
+                other => return Err(self.wrong(&format!("`interface.{other}` is not known"))),
+            }
+        }
+        Ok(interface)
+    }
+
+    /// The prompts of the user.
+    #[must_use]
+    pub fn history(&self) -> History {
+        History::new(self.state.clone())
     }
 
     /// Save a server. `old` is the name it had, or `None` for a new one.

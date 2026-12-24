@@ -38,6 +38,7 @@ dependencies = [
 name = "acp-cli-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "security-framework",
  "serde",
  "serde_json",

@@ -26,6 +26,8 @@ pub struct Theme {
     pub removed: Style,
     pub selection: Style,
     pub markdown: MarkdownStyle,
+    /// Whether links are marked, so that the terminal can open them.
+    pub links: bool,
 }
 
 impl Theme {
@@ -86,6 +88,7 @@ impl Theme {
             removed: pick(0x0042_2430, 0x00fb_dfe2).background(),
             selection: if selection.bg.is_some() { selection } else { Style::new().add_modifier(Modifier::REVERSED) },
             markdown,
+            links: false,
         }
     }
 }

@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Activity, Answer, Capabilities, Command, ItemId, Level, Link, PlanStep, Question, QuestionId, Role, SessionEntry,
-    SessionId, Setting, SubmissionId, ToolContent, ToolKind, ToolStatus, Usage,
+    Activity, Answer, Capabilities, Command, Image, ItemId, Level, Link, PlanStep, Question, QuestionId, Role,
+    SessionEntry, SessionId, Setting, SubmissionId, ToolContent, ToolKind, ToolStatus, Usage,
 };
 
 /// An event with its origin.
@@ -118,6 +118,19 @@ pub enum Event {
     Usage {
         usage: Usage,
     },
+    /// There is a place in the session that has a name, or something about it has changed. What is missing stays.
+    Checkpoint {
+        id: String,
+        /// The entry next to it, and whether it is behind that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<(ItemId, bool)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewind: Option<bool>,
+    },
+    /// Everything after the checkpoint is no longer part of the session.
+    Rewound {
+        checkpoint: String,
+    },
     /// The prompt is in the conversation, as the given message.
     PromptInserted {
         submission: SubmissionId,
@@ -158,6 +171,8 @@ pub enum Action {
     Prompt {
         submission: SubmissionId,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     /// Stop the current work and drop prompts that wait.
     Cancel,
@@ -174,6 +189,20 @@ pub enum Action {
     /// Leave the open session and open another, or a new one.
     Open {
         session: Option<SessionEntry>,
+    },
+    /// Change the title of a session and send [`Event::Sessions`]. A failure is a notice without a session, as for the next.
+    Rename {
+        session: SessionId,
+        title: String,
+    },
+    Delete {
+        session: SessionId,
+    },
+    /// Copy the open session and open the copy.
+    Fork,
+    /// Go back to a checkpoint. [`Event::Rewound`] says when that is done.
+    Rewind {
+        checkpoint: String,
     },
     /// Try again after a failure.
     Reconnect,

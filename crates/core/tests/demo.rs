@@ -32,7 +32,7 @@ impl Run {
     }
 
     async fn prompt(&mut self, text: &str) {
-        let request = self.client.prompt(text).unwrap();
+        let request = self.client.prompt(text, Vec::new()).unwrap();
         self.connection.requests.send(request).await.unwrap();
     }
 }

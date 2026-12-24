@@ -1,5 +1,6 @@
 //! The place where a prompt is written.
 
+use acp_cli_core::model::Image;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -10,6 +11,7 @@ use std::ops::Range;
 use xai_ratatui_textarea::{ElementKind, MouseAction, TextArea, TextAreaState};
 
 use crate::theme::Theme;
+use crate::vim::{Handled, Vim};
 
 /// A paste with more lines or characters than this becomes one mark.
 const PASTE: (usize, usize) = (8, 800);
@@ -18,6 +20,7 @@ const HISTORY: usize = 500;
 
 const PASTED: ElementKind = ElementKind(1);
 const FILE: ElementKind = ElementKind(2);
+const IMAGE: ElementKind = ElementKind(3);
 
 pub struct Composer {
     editor: TextArea,
@@ -30,6 +33,10 @@ pub struct Composer {
     draft: String,
     /// A draft that was put away.
     stash: Option<String>,
+    /// Images with the marks that stand for them in the text.
+    images: Vec<(String, Image)>,
+    /// Images so far. Their numbers are never used again, because an old prompt may still have them.
+    counted: usize,
     /// The text is one line and must not be readable.
     secret: bool,
 }
@@ -47,6 +54,8 @@ impl Default for Composer {
             browsing: None,
             draft: String::new(),
             stash: None,
+            images: Vec::new(),
+            counted: 0,
             secret: false,
         }
     }
@@ -85,14 +94,77 @@ impl Composer {
         self.browsing = None;
     }
 
-    /// Take the text to send it.
+    /// Prompts of earlier times, the last one at the end.
+    pub fn load(&mut self, mut history: Vec<String>) {
+        history.drain(..history.len().saturating_sub(HISTORY));
+        self.history = history;
+    }
+
+    /// Remove the text because it was sent, and return how it is remembered.
     pub fn take(&mut self) -> String {
-        let text = self.editor.text().trim().to_owned();
+        let text = without_images(self.editor.text().trim());
         self.remember(&text);
         let next = self.stash.take().unwrap_or_default();
+        self.images.retain(|(mark, _)| next.contains(mark));
         self.set(&next);
         self.editor.clear_history();
         text
+    }
+
+    /// Bring back a text that was not sent after all.
+    pub fn put_back(&mut self, text: &str, images: Vec<Image>) {
+        if !self.is_empty() {
+            self.stash();
+        }
+        // The marks are in the same order as the images.
+        let (mut out, mut rest) = (String::new(), text);
+        let mut images = images.into_iter();
+        while let Some(mark) = image_mark(rest) {
+            out.push_str(&rest[..mark.start]);
+            match images.next() {
+                Some(image) => out.push_str(&self.keep(image)),
+                None => out.push_str(&without_images(&rest[mark.clone()])),
+            }
+            rest = &rest[mark.end..];
+        }
+        out.push_str(rest);
+        self.set(&out);
+    }
+
+    fn keep(&mut self, image: Image) -> String {
+        self.counted += 1;
+        let mark = format!("{IMAGE_MARK}{}]", self.counted);
+        self.images.push((mark.clone(), image));
+        mark
+    }
+
+    /// Add an image where the cursor is.
+    pub fn attach(&mut self, image: Image, theme: &Theme) {
+        self.browsing = None;
+        self.editor.delete_selection();
+        let mark = self.keep(image);
+        let shown = Line::from(Span::styled(mark.clone(), theme.accent));
+        self.editor.insert_element(&mark, IMAGE, Some(shown));
+        self.editor.insert_str(" ");
+    }
+
+    /// The images whose marks are in the text, in the order of the marks.
+    #[must_use]
+    pub fn images(&self) -> Vec<Image> {
+        let place = |(mark, image): &(String, Image)| Some((self.text().find(mark.as_str())?, image.clone()));
+        let mut images: Vec<_> = self.images.iter().filter_map(place).collect();
+        images.sort_by_key(|(at, _)| *at);
+        images.into_iter().map(|(_, image)| image).collect()
+    }
+
+    /// Let the keys of Vim have a key. Returns whether it was for them.
+    pub fn vim(&mut self, vim: &mut Vim, key: KeyEvent) -> bool {
+        let before = self.editor.text().len();
+        let handled = vim.key(key, &mut self.editor) == Handled::Yes;
+        if self.editor.text().len() != before {
+            self.browsing = None;
+        }
+        handled
     }
 
     fn remember(&mut self, text: &str) {
@@ -269,6 +341,30 @@ impl Composer {
         }
         self.editor.cursor_pos_with_state(self.area, self.state)
     }
+}
+
+const IMAGE_MARK: &str = "[Image #";
+
+/// The first mark of an image.
+fn image_mark(text: &str) -> Option<Range<usize>> {
+    text.match_indices(IMAGE_MARK).find_map(|(at, _)| {
+        let number = at + IMAGE_MARK.len();
+        let digits = text[number..].bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0 && text[number + digits..].starts_with(']')).then(|| at..number + digits + 1)
+    })
+}
+
+/// A text whose marks no longer stand for an image.
+#[must_use]
+pub fn without_images(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(mark) = image_mark(rest) {
+        out.push_str(&rest[..mark.start]);
+        out.push_str("[Earlier image");
+        out.push_str(&rest[mark.start + "[Image".len()..mark.end]);
+        rest = &rest[mark.end..];
+    }
+    out + rest
 }
 
 /// Whether a key asks for a new line instead of sending.

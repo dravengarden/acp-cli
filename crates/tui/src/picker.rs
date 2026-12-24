@@ -42,7 +42,10 @@ impl Picker {
     pub fn search(&mut self, query: &str) {
         let mut found: Vec<_> =
             self.entries.iter().enumerate().filter_map(|(at, e)| Some((score(query, &e.label)?, at))).collect();
-        found.sort_by_key(|(score, at)| (std::cmp::Reverse(*score), *at));
+        // Without a query every entry is as good as another, and the order means something.
+        if !query.trim().is_empty() {
+            found.sort_by_key(|(score, at)| (std::cmp::Reverse(*score), *at));
+        }
         self.found = found.into_iter().map(|(_, at)| at).collect();
         self.selected = 0;
     }
@@ -182,6 +185,6 @@ mod tests {
 
     #[test]
     fn without_a_query_the_order_stays() {
-        assert_eq!(found("", &["b", "a", "c"]), ["b", "a", "c"]);
+        assert_eq!(found("", &["long one", "a", "c"]), ["long one", "a", "c"]);
     }
 }

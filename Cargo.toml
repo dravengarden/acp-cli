@@ -18,7 +18,7 @@ xai-grok-markdown = { path = "vendor/markdown" }
 xai-grok-markdown-core = { path = "vendor/markdown-core" }
 xai-ratatui-textarea = { path = "vendor/textarea" }
 
-agent-client-protocol = { version = "=5.10.0", features = ["process", "unstable_protocol_v2"] }
+agent-client-protocol = { version = "=5.10.0", features = ["process", "unstable_protocol_v2", "unstable_session_fork", "unstable_session_rewind"] }
 anstyle = "1.0"
 anstyle-lossy = "1.1.4"
 anstyle-syntect = "1.0.4"

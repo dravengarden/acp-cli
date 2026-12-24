@@ -131,6 +131,17 @@ impl Transcript {
         }
     }
 
+    /// Remove everything from this entry on.
+    pub fn truncate(&mut self, len: usize) {
+        for entry in self.entries.drain(len.min(self.entries.len())..) {
+            self.index.remove(&entry.id);
+            if let Body::Memory { bytes, .. } = entry.body {
+                self.memory -= bytes;
+            }
+        }
+        self.moved = self.moved.min(len);
+    }
+
     /// Move old entries to the file until half of the limit is free, so that this happens rarely.
     fn move_old(&mut self) {
         while self.memory > self.limit / 2 && self.moved + RECENT < self.entries.len() {
@@ -208,6 +219,20 @@ mod tests {
         }
         assert!(t.memory() <= 200_000);
         assert!(text(&t.get(3).unwrap()).ends_with(" more"));
+    }
+
+    #[test]
+    fn the_end_can_be_removed() {
+        let mut t = Transcript::with_limit(20_000);
+        for n in 0..200 {
+            t.upsert(&ItemId(n.to_string()), || Item::Assistant { text: "x".repeat(1_000) }, |_| {});
+        }
+        t.truncate(3);
+        assert_eq!((t.len(), t.position(&"3".into()), t.memory()), (3, None, 0));
+        t.upsert(&"3".into(), || Item::Assistant { text: "new".into() }, |_| {});
+        assert_eq!(text(&t.get(3).unwrap()), "new");
+        t.truncate(9);
+        assert_eq!(t.len(), 4);
     }
 
     #[test]

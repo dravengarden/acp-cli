@@ -36,6 +36,25 @@ fn a_server_is_saved_changed_and_removed() {
 }
 
 #[test]
+fn the_interface_can_be_configured() {
+    let (home, store) = store();
+    assert!(!store.interface().unwrap().vim);
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    let write = |text: &str| std::fs::write(store.config_file(), text).unwrap();
+    write(
+        "[interface]\nvim = true\nsave_prompts = false\n[interface.keys]\nhelp = \"f2\"\nstash = []\nview = [\"f3\", \"f4\"]",
+    );
+    let interface = store.interface().unwrap();
+    assert!(interface.vim && interface.forget_prompts);
+    assert_eq!(interface.keys["help"], ["f2"]);
+    assert_eq!((interface.keys["stash"].len(), interface.keys["view"].len()), (0, 2));
+    for wrong in ["interface = 1", "[interface]\nvim = 1", "[interface]\nvi = true", "[interface.keys]\nhelp = 3"] {
+        write(wrong);
+        assert!(store.interface().unwrap_err().to_string().contains("config.toml"), "{wrong}");
+    }
+}
+
+#[test]
 fn names_are_checked() {
     let (_home, store) = store();
     store.save(None, &server("codex")).unwrap();

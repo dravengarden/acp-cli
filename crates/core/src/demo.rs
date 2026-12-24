@@ -84,7 +84,7 @@ impl Server {
         self.connection(Event::Link { link: Link::Connecting }).await?;
         self.connection(Event::Hello {
             server: "demo".into(),
-            capabilities: Capabilities { keeps_submissions: false, local: true, login: false },
+            capabilities: Capabilities { local: true, images: true, ..Capabilities::default() },
         })
         .await?;
         self.open(history).await?;
@@ -151,7 +151,7 @@ impl Server {
             return Ok(());
         }
         match request.action {
-            Action::Prompt { submission, text } => self.held.push((submission, text)),
+            Action::Prompt { submission, text, .. } => self.held.push((submission, text)),
             Action::Set { setting, value } if setting == "model" => {
                 self.model = value;
                 self.settings().await?;
@@ -174,6 +174,10 @@ impl Server {
             Action::Set { .. }
             | Action::Answer { .. }
             | Action::Cancel
+            | Action::Rename { .. }
+            | Action::Delete { .. }
+            | Action::Fork
+            | Action::Rewind { .. }
             | Action::Reconnect
             | Action::Login
             | Action::Ran { .. } => {}

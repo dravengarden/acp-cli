@@ -1,8 +1,11 @@
 //! Lines cut to the width of the screen.
 
+use std::num::NonZeroU16;
 use std::ops::Range;
 use std::sync::Arc;
 
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -45,6 +48,26 @@ impl Row {
         out
     }
 
+    /// Draw it into an area of one row. `links` marks them for the terminal, so that it can open them.
+    pub(crate) fn draw(&self, area: Rect, buf: &mut Buffer, links: bool) {
+        buf.set_style(area, self.fill);
+        buf.set_line(area.x, area.y, &self.line, area.width);
+        for (columns, to) in self.links.iter().filter(|(_, to)| links && is_web(to)) {
+            let mut x = columns.start;
+            while x < columns.end.min(usize::from(area.width)) {
+                let Some(cell) = u16::try_from(x).ok().and_then(|x| buf.cell_mut((area.x + x, area.y))) else { break };
+                let width = u16::try_from(cell.symbol().width()).unwrap_or(1).max(1);
+                // Each cell has it, because the terminal may be sent any part of a row.
+                let symbol = format!("{}{}{CLOSE}", open_link(to), cell.symbol());
+                cell.set_symbol(&symbol);
+                if let Some(width) = NonZeroU16::new(width) {
+                    cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+                }
+                x += usize::from(width);
+            }
+        }
+    }
+
     /// Put something before the text.
     pub(crate) fn prefix(&mut self, prefix: Span<'static>) {
         let width = prefix.width();
@@ -54,6 +77,21 @@ impl Row {
             *columns = columns.start + width..columns.end + width;
         }
     }
+}
+
+/// Ends a link for the terminal.
+pub const CLOSE: &str = "\u{1b}]8;;\u{1b}\\";
+
+/// Starts a link for the terminal. Parts with the same name belong together, also over several rows.
+pub fn open_link(to: &str) -> String {
+    let name = to.bytes().fold(5381_u32, |hash, b| hash.wrapping_mul(33) ^ u32::from(b));
+    format!("\u{1b}]8;id={name:x};{to}\u{1b}\\")
+}
+
+/// Whether the terminal may get it. It must not contain anything that ends the sequence.
+pub fn is_web(to: &str) -> bool {
+    let is_web = ["https://", "http://"].iter().any(|s| to.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
+    is_web && to.len() <= 2_000 && to.bytes().all(|b| b.is_ascii_graphic())
 }
 
 struct Cell<'a> {

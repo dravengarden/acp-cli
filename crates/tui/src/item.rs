@@ -29,6 +29,8 @@ const COLORED: usize = 256 * 1024;
 pub struct Look {
     pub width: usize,
     pub open: bool,
+    /// Without any limit. It is also open then.
+    pub whole: bool,
     /// It is the last entry and the server is working.
     pub live: bool,
 }
@@ -89,6 +91,17 @@ fn renderer(width: usize, theme: &Theme) -> StreamingMarkdownRenderer {
     let mut renderer = StreamingMarkdownRenderer::new(theme.markdown, true);
     renderer.set_max_table_width(Some(width.saturating_sub(2)));
     renderer
+}
+
+impl Look {
+    /// Rows of one part at most, if it is not open or if it is.
+    fn limit(self, closed: usize) -> usize {
+        match self {
+            Self { whole: true, .. } => usize::MAX,
+            Self { open: true, .. } => OPEN,
+            _ => closed,
+        }
+    }
 }
 
 impl Stream {
@@ -274,7 +287,7 @@ fn output(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     if text.is_empty() {
         return;
     }
-    let limit = if look.open { OPEN } else { OUTPUT };
+    let limit = look.limit(OUTPUT);
     let mut last: Vec<&str> = text.rsplit('\n').take(limit).collect();
     last.reverse();
     let shown = last.iter().map(|l| l.len() + 1).sum::<usize>();
@@ -285,10 +298,17 @@ fn output(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     let width = look.width.saturating_sub(4);
     for line in last {
         let from = rows.len();
-        // One line can be a whole file.
-        let end = line.char_indices().nth(if look.open { 20_000 } else { width * 2 }).map_or(line.len(), |(at, _)| at);
-        let mut shown = Line::styled(line[..end].to_owned(), theme.dim);
-        if end < line.len() {
+        // One line can be a whole file. Its colors take room in the text, but not on the screen.
+        let (chars, columns) = match look {
+            Look { whole: true, .. } => (usize::MAX, usize::MAX),
+            Look { open: true, .. } => (100_000, 20_000),
+            _ => (width * 10, width * 2),
+        };
+        let end = line.char_indices().nth(chars).map_or(line.len(), |(at, _)| at);
+        let mut shown = crate::ansi::line(&line[..end], theme.dim);
+        let cut = shown.width() > columns;
+        shorten(&mut shown, columns);
+        if cut || end < line.len() {
             shown.push_span("…");
         }
         wrap(&shown, &[], width, rows);
@@ -303,7 +323,7 @@ fn diff(path: &str, old: &str, new: &str, look: Look, theme: &Theme, rows: &mut 
     let digits = digits(old.lines().count().max(new.lines().count()));
     rows.push(summary(path, count(ChangeTag::Insert), count(ChangeTag::Delete), theme));
     let (old_colors, new_colors) = (highlight(path, old, theme), highlight(path, new, theme));
-    let limit = rows.len() + if look.open { OPEN } else { DIFF };
+    let limit = rows.len().saturating_add(look.limit(DIFF));
     for (n, group) in groups.iter().enumerate() {
         if n > 0 {
             rows.push(note("⋮", theme));
@@ -332,7 +352,7 @@ fn patch(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     if files.is_empty() {
         return output(text, look, theme, rows);
     }
-    let limit = rows.len() + if look.open { OPEN } else { DIFF };
+    let limit = rows.len().saturating_add(look.limit(DIFF));
     for file in files {
         let count = |sign| file.hunks.iter().flat_map(|h| &h.lines).filter(|(s, _)| *s == sign).count();
         let path = file.new.or(file.old).unwrap_or_default();

@@ -14,6 +14,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 use crate::item::{Look, Rendered, is_brief};
+use crate::rows::Row;
 use crate::theme::Theme;
 
 /// Entries that stay rendered away from the screen.
@@ -83,6 +84,8 @@ pub struct View {
     open: bool,
     toggled: HashSet<ItemId>,
     selection: Option<Selection>,
+    /// Entries before this one are not shown.
+    first: usize,
     /// The mouse button is held.
     dragging: bool,
     area: Rect,
@@ -98,6 +101,7 @@ impl Default for View {
             open: false,
             toggled: HashSet::new(),
             selection: None,
+            first: 0,
             dragging: false,
             area: Rect::ZERO,
             screen: Vec::new(),
@@ -128,7 +132,7 @@ impl View {
         let revision = t.revision(at).unwrap_or_default();
         let last = at + 1 == t.len();
         let open = self.open != t.id(at).is_some_and(|id| self.toggled.contains(id));
-        let look = Look { width: usize::from(self.area.width), open, live: last && content.busy };
+        let look = Look { width: usize::from(self.area.width), open, whole: false, live: last && content.busy };
         let shown = self.cache.entry(at).or_insert_with(|| Shown {
             revision: 0,
             above: 0,
@@ -158,14 +162,14 @@ impl View {
     /// The first line on the screen when the end is visible.
     fn end(&mut self, content: Content) -> (usize, usize) {
         let mut left = usize::from(self.area.height);
-        for item in (0..content.transcript.len()).rev() {
+        for item in (self.first..content.transcript.len()).rev() {
             let height = self.height(content, item);
             if height >= left {
                 return (item, height - left);
             }
             left -= height;
         }
-        (0, 0)
+        (self.first, 0)
     }
 
     /// The first line on the screen. It adapts to a transcript that was replaced and a width that has changed.
@@ -230,6 +234,37 @@ impl View {
         self.anchor = Anchor::End;
     }
 
+    /// The last entry on the screen.
+    #[must_use]
+    pub fn last(&self) -> usize {
+        self.screen.last().map_or(0, |(item, _)| *item)
+    }
+
+    /// Show only what comes after this many entries.
+    pub fn skip(&mut self, entries: usize) {
+        self.first = entries;
+    }
+
+    /// The rows of an entry as they are now, with the empty line before it.
+    pub(crate) fn rows(&mut self, content: Content, at: usize, width: u16) -> Vec<Row> {
+        self.area.width = width;
+        let shown = self.shown(content, at);
+        shown.gap.then(Row::default).into_iter().chain(shown.content.rows.iter().cloned()).collect()
+    }
+
+    /// Rows of all entries that are shown, or `most` if there are more.
+    pub(crate) fn wanted(&mut self, content: Content, width: u16, most: usize) -> usize {
+        self.area.width = width;
+        let mut rows = 0;
+        for at in (self.first..content.transcript.len()).rev() {
+            rows += self.height(content, at);
+            if rows >= most {
+                return most;
+            }
+        }
+        rows
+    }
+
     /// Go to the previous or next message of the user.
     pub fn to_message(&mut self, content: Content, down: bool) {
         let t = content.transcript;
@@ -286,7 +321,7 @@ impl View {
         let height = usize::from(area.height);
         let count = content.transcript.len();
         self.screen.clear();
-        if height == 0 || count == 0 {
+        if height == 0 || count <= self.first {
             return;
         }
         let (mut item, mut line) = self.top(content);
@@ -300,7 +335,7 @@ impl View {
         if self.screen.len() < height && !self.follows() || ends {
             let short = self.screen.len() < height;
             self.anchor = Anchor::End;
-            if short && self.screen.first() != Some(&(0, 0)) {
+            if short && self.screen.first() != Some(&(self.first, 0)) {
                 return self.draw(content, area, buf, spinner);
             }
         }
@@ -310,8 +345,7 @@ impl View {
             let shown = &self.cache[&item];
             let Some(at) = line.checked_sub(usize::from(shown.gap)) else { continue };
             let row = &shown.content.rows[at];
-            buf.set_style(Rect { y, height: 1, ..area }, row.fill);
-            buf.set_line(area.x, y, &row.line, area.width);
+            row.draw(Rect { y, height: 1, ..area }, buf, content.theme.links);
             if row.spinner {
                 let style = row.line.spans.first().map(|s| s.style).unwrap_or_default();
                 buf.set_span(area.x, y, &Span::styled(spinner, style), 1);

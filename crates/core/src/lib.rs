@@ -10,6 +10,8 @@ pub mod credentials;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod event;
+pub mod history;
+mod image;
 pub mod model;
 pub mod record;
 pub mod servers;

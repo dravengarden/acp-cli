@@ -9,7 +9,7 @@ use acp_cli_acp::Agent;
 use acp_cli_core::backend::{Backend, Connection};
 use acp_cli_core::event::{Event, Request};
 use acp_cli_core::model::{
-    Activity, Answer, ChoiceKind, Item, ItemId, Level, Question, SessionId, Stop, SubmissionId, ToolStatus,
+    Activity, Answer, ChoiceKind, Image, Item, ItemId, Level, Question, SessionId, Stop, SubmissionId, ToolStatus,
 };
 use acp_cli_core::state::{Client, Delivery};
 use acp_cli_core::text::reveal;
@@ -24,6 +24,7 @@ const INTERRUPTED: u8 = 130;
 
 pub struct Job {
     pub prompt: String,
+    pub images: Vec<Image>,
     /// Settings to change first, by their names and those of the values.
     pub settings: Vec<(String, String)>,
     /// Allow whatever the agent asks permission for.
@@ -103,7 +104,13 @@ impl Run<'_> {
 
         let from = self.client.session().map_or(0, |s| s.transcript.len());
         self.shown = from;
-        let request = self.client.prompt(&self.job.prompt).ok_or_else(|| io::Error::other("there is no prompt"))?;
+        if !self.job.images.is_empty() && !self.client.capabilities().images {
+            return Err(io::Error::other("this server takes no images"));
+        }
+        let request = self
+            .client
+            .prompt(&self.job.prompt, self.job.images.clone())
+            .ok_or_else(|| io::Error::other("there is no prompt"))?;
         if let (Some(session), Some(o)) = (request.session.clone(), self.client.outbox().last()) {
             let submission = o.submission.clone();
             self.turn = Some(Turn { session, submission, from, inserted: None, busy: false, replayed: 0, over: false });

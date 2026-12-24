@@ -59,7 +59,7 @@ fn submission(action: &Action) -> SubmissionId {
 #[test]
 fn a_prompt_leaves_the_outbox_when_it_is_inserted() {
     let mut c = ready();
-    let request = c.prompt("hi").unwrap();
+    let request = c.prompt("hi", Vec::new()).unwrap();
     assert_eq!(c.outbox()[0].delivery, Delivery::Sent);
     c.apply(on(1, "s", say("m1", Role::User, "hi")));
     assert_eq!(c.outbox()[0].delivery, Delivery::Visible);
@@ -71,10 +71,10 @@ fn a_prompt_leaves_the_outbox_when_it_is_inserted() {
 #[test]
 fn a_lost_answer_is_never_repeated_silently() {
     let mut c = ready();
-    let first = c.prompt("deploy").unwrap();
+    let first = c.prompt("deploy", Vec::new()).unwrap();
     c.apply(link(1, Link::Reconnecting { attempt: 1 }));
     assert_eq!(c.outbox()[0].delivery, Delivery::Unknown);
-    assert!(c.prompt("more").is_none(), "nothing can be sent while disconnected");
+    assert!(c.prompt("more", Vec::new()).is_none(), "nothing can be sent while disconnected");
     c.apply(link(2, Link::Ready));
     assert!(c.resend_safely().is_empty(), "the server did not say that this is safe");
     let again = c.resend(&submission(&first.action)).unwrap();
@@ -91,7 +91,7 @@ fn a_server_that_remembers_submissions_gets_them_again() {
         capabilities: Capabilities { keeps_submissions: true, ..Capabilities::default() },
     };
     c.apply(Envelope { generation: 1, session: None, event: hello });
-    c.prompt("a").unwrap();
+    c.prompt("a", Vec::new()).unwrap();
     c.apply(link(2, Link::Ready));
     assert_eq!(c.resend_safely().len(), 1);
     assert!(c.resend_safely().is_empty());
@@ -107,11 +107,11 @@ fn a_server_that_remembers_submissions_gets_them_again() {
 #[test]
 fn a_refused_prompt_gives_its_text_back() {
     let mut c = ready();
-    let id = submission(&c.prompt("text").unwrap().action);
+    let id = submission(&c.prompt("text", Vec::new()).unwrap().action);
     assert_eq!(c.discard(&id), None, "it may still arrive");
     c.apply(on(1, "s", Event::PromptRefused { submission: id.clone(), reason: "quota".into() }));
     assert_eq!(c.outbox()[0].delivery, Delivery::Refused("quota".into()));
-    assert_eq!(c.discard(&id).as_deref(), Some("text"));
+    assert_eq!(c.discard(&id).map(|o| o.text).as_deref(), Some("text"));
 }
 
 #[test]
