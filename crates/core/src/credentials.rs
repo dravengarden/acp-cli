@@ -95,7 +95,7 @@ impl Vault {
         match self.read()?.remove(server) {
             Some(entry) if entry.origin == origin => match entry.token {
                 Some(token) => Ok(Some(token)),
-                None => keychain::get(server),
+                None => keychain::get(&account(server, origin)),
             },
             _ => Ok(None),
         }
@@ -111,7 +111,7 @@ impl Vault {
     ) -> io::Result<()> {
         self.change(|all| {
             allowed()?;
-            let kept = keychain::put(server, token)?;
+            let kept = keychain::put(&account(server, origin), token)?;
             let token = (!kept).then(|| token.clone());
             all.insert(server.to_owned(), Entry { origin: origin.to_owned(), token });
             Ok(true)
@@ -122,7 +122,7 @@ impl Vault {
     /// Whether there was one.
     pub fn remove(&self, server: &str) -> io::Result<bool> {
         self.change(|all| match all.remove(server) {
-            Some(Entry { token: None, .. }) => keychain::remove(server).map(|()| true),
+            Some(Entry { token: None, origin }) => keychain::remove(&account(server, &origin)).map(|()| true),
             entry => Ok(entry.is_some()),
         })
     }
@@ -130,11 +130,12 @@ impl Vault {
     pub fn rename(&self, old: &str, new: &str) -> io::Result<()> {
         self.change(|all| {
             let Some(entry) = all.remove(old) else { return Ok(false) };
+            let (from, to) = (account(old, &entry.origin), account(new, &entry.origin));
             if entry.token.is_none()
-                && let Some(token) = keychain::get(old)?
+                && let Some(token) = keychain::get(&from)?
             {
-                keychain::put(new, &token)?;
-                keychain::remove(old)?;
+                keychain::put(&to, &token)?;
+                keychain::remove(&from)?;
             }
             all.insert(new.to_owned(), entry);
             Ok(true)
@@ -166,6 +167,11 @@ impl Vault {
     }
 }
 
+/// The name in the keychain. It has the origin, so that a token never meets another one, whatever fails in between.
+fn account(server: &str, origin: &str) -> String {
+    format!("{server} {origin}")
+}
+
 /// The keychain of macOS. Elsewhere the file has the token.
 #[cfg(target_os = "macos")]
 mod keychain {
@@ -183,20 +189,20 @@ mod keychain {
         io::Error::other(format!("the keychain refuses: {e}"))
     }
 
-    pub fn get(server: &str) -> io::Result<Option<Secret>> {
-        match get_generic_password(SERVICE, server) {
+    pub fn get(account: &str) -> io::Result<Option<Secret>> {
+        match get_generic_password(SERVICE, account) {
             Ok(bytes) => Ok(String::from_utf8(bytes).ok().and_then(|t| Secret::new(&t).ok())),
             Err(e) if e.code() == NOT_FOUND => Ok(None),
             Err(e) => Err(failed(e)),
         }
     }
 
-    pub fn put(server: &str, token: &Secret) -> io::Result<bool> {
-        set_generic_password(SERVICE, server, token.expose().as_bytes()).map(|()| true).map_err(failed)
+    pub fn put(account: &str, token: &Secret) -> io::Result<bool> {
+        set_generic_password(SERVICE, account, token.expose().as_bytes()).map(|()| true).map_err(failed)
     }
 
-    pub fn remove(server: &str) -> io::Result<()> {
-        match delete_generic_password(SERVICE, server) {
+    pub fn remove(account: &str) -> io::Result<()> {
+        match delete_generic_password(SERVICE, account) {
             Err(e) if e.code() != NOT_FOUND => Err(failed(e)),
             _ => Ok(()),
         }

@@ -1,6 +1,6 @@
 # acp-cli: design
 
-Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stage 2 is done. Stage 3 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
+Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stages 2 and 3 are done; the Skymote side of stage 3 is not deployed. Stage 4 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
 
 ## 1. Goal
 
@@ -40,7 +40,7 @@ Checked on 2026-12-23 and 2026-12-24:
   command can come before the tool call that shows it; Codex refuses `session/new` without a login, while Claude creates the
   session and fails the first turn; each marks a free answer in a form in its own `_meta` key. `scripted-agent` does these things.
 - Skymote is a TypeScript Worker with one Durable Object per session and a directory object per user. It has one owner and
-  one static bearer token. Its event sockets hibernate. Its only sandbox today is an in-memory toy.
+  one static bearer token. Its sockets hibernate. Its sandboxes are Firecracker machines on Hawk.
 
 ## 3. Structure
 
@@ -80,7 +80,9 @@ default_server = "skymote"
 
 [servers.skymote]
 url = "wss://skymote.example/acp"
-auth = "bearer"              # the secret is in the credential store, never here
+# Without one of these the user is asked for the token, and the credential store keeps it.
+# token_env = "SKYMOTE_TOKEN"
+# token_command = ["pass", "show", "skymote"]
 
 [servers.codex]
 command = ["codex-acp"]
@@ -93,16 +95,23 @@ Several processes share these files:
 
 - Configuration written by the user and data written by the picker (last use, account label) are separate files.
 - Every change takes a cross-process lock, reads the file again, applies only its own change, and replaces the file.
-- (Stage 3, the first stage with a credential of our own.) Login, refresh, logout and removal of one server share a second lock. Inside it, the stored credential is read again; if
-  its generation changed, the new one is used. A late refresh cannot undo a logout.
-- If a refresh may have succeeded without being saved, the old token is not tried again. The user logs in.
+- The tokens are in a third file, `credentials.json`, with a lock of its own. A login reads the configuration again while it
+  holds that lock, and a removal changes the configuration first. So a login that ends late cannot bring back the token of a
+  server that was removed or got another origin.
+- Tokens that are refreshed come with stage 5. Then a stored token also gets a generation: whoever holds the lock reads it
+  again, and uses a new one instead of refreshing. A late refresh cannot undo a logout. If a refresh may have succeeded
+  without being saved, the old token is not tried again, and the user logs in.
 
 ### 4.2 Connection
 
 `connecting → needs_login | ready → reconnecting → …`, plus `incompatible` (no ACP v2) and `failed`.
 
-- A remote connection reconnects with exponential backoff and jitter. A rejected credential goes to `needs_login` and is not
-  retried. A crashed stdio agent is restarted only on request.
+- A remote connection reconnects with exponential backoff and jitter, from half a second to 30 seconds, for as long as it takes.
+  This starts only after the address has worked once in this process; before that, it is more likely wrong than broken, and
+  the client says so and waits. A rejected credential goes to `needs_login` and is not retried. A crashed stdio agent is
+  restarted only on request.
+- The client pings every 20 seconds. If nothing at all arrives after two pings, the connection counts as lost. A ping does not
+  wake a sleeping Skymote.
 - After a reconnect the client initializes again and resumes the open session with its original working directory and full
   replay. It builds the replay beside the old view and swaps only after `replay_complete`, a current state and a success
   response. A truncated replay is discarded. An unknown session is reported as gone.
@@ -134,12 +143,13 @@ Several processes share these files:
  Enter connect · a add · e edit · d default · x remove · / filter · q quit
 ```
 
-`l` for the login to a remote server comes with stage 3. Letters are commands here, so a filter starts with `/`.
+Letters are commands here, so a filter starts with `/`. A remote server asks for its token when it is opened, and `/login`
+replaces it.
 
 - The picker itself contacts and starts nothing. Only the default server or a picked one is opened.
 - After connecting: log in if needed, then a new session, with `/resume` to pick an earlier one from this server.
 - Choosing another server from `/servers` closes this connection first, with a warning if that stops local work.
-- `acp-cli servers test` reports each step: protocol version, login, sessions; for remote servers also reachability and TLS. It
+- `acp-cli servers test` reports each step: protocol version, login, sessions; for a remote server also why it cannot be reached. It
   creates nothing.
 - The first start offers the agents found on `PATH`, also an adapter through `npx` for a program that needs one. It runs none
   before the user chooses.
@@ -155,7 +165,7 @@ acp-cli                                 # default server, or the picker
 acp-cli skymote                         # this server
 acp-cli skymote --resume [<session>]    # an earlier session
 acp-cli servers list|add|test|remove|default
-acp-cli servers login|logout            # stage 3
+acp-cli servers login|logout skymote    # the token is typed unseen, or comes from a pipe
 acp-cli sessions list -s skymote
 acp-cli skymote --log wire.txt          # write down what is exchanged, readable only by the user
 acp-cli run -s skymote "fix the tests"  # stage 4: headless; --json prints NDJSON
@@ -224,12 +234,15 @@ Two separate layers:
 
 Client rules:
 
-- A credential is bound to one server profile and its exact origin. It is never sent after a redirect to another origin.
+- A credential is bound to one server profile and its exact origin. It is never sent after a redirect to another origin;
+  no redirect is followed at all.
 - `wss` only, except on loopback. Secrets never appear in a URL, an argument, a log or an error.
-- Storage: macOS Keychain; otherwise a `0600` file in a `0700` directory. An environment variable or a command can supply it.
+- Storage: macOS Keychain; otherwise a `0600` file in a `0700` directory. An environment variable or a command can supply it,
+  and then the client never asks for one.
+- A typed token is stored only after the server has accepted it.
 - Errors from the HTTP layer keep the status and drop the body and headers, because the SDK puts the response body into its
   error text.
-- The library asks a `CredentialProvider`, so Matrix can supply its own identity.
+- The library asks a `Credentials` object for each connection, so Matrix can supply its own identity.
 
 Skymote, stage A: the existing owner token.
 
@@ -250,13 +263,13 @@ it cannot bypass revocation. Stage B is an access control change and needs separ
 - New route `/acp`, WebSocket only. The Worker authenticates, then hands the socket to a **Connection** Durable Object, one
   per socket.
 - The TypeScript SDK keeps connection state in memory, so it cannot survive hibernation. Skymote uses the SDK's schema types
-  and its own small dispatcher. It stores the negotiated state, the identity, active sessions and pending requests.
+  and its own small dispatcher. What it negotiated and which sessions are open is attached to the socket; the object stores nothing.
 - A subscription lives as long as its socket, also while both objects sleep. It is removed when the socket closes or when a
   delivery finds the connection gone. There is no expiry timer.
 - Several clients may be live on one session. The Session object puts prompts in order and sends updates to all of them.
   Cancel and close stop the shared work, and the UI says so.
 
-What the current code lacks:
+What ACP needed there. Skymote's own design says how it is built:
 
 | ACP v2 | Work in Skymote |
 | --- | --- |
@@ -289,11 +302,17 @@ Stage 2 was checked with the real programs of `codex-acp` and `claude-agent-acp`
 neither was logged in on the machine: edit, permission, command, end of the turn, list and resume. `just try-agent` repeats this
 with a real model.
 
-## 10. Still to prove
+Stage 3 was checked with a real Skymote in `wrangler dev`, with the scripted model of its tests, through a network that is cut on
+purpose: 70 turns, one connection lost before a prompt arrived and one after, a second client that reads the history, and a
+prompt after both objects slept. `just try-skymote <checkout>` repeats this. The keychain of macOS is only compiled, not tried.
 
-First step of stage 3, before the rest of it is built:
+## 10. What was proved first
 
-1. Pi Durable can report which inserted message belongs to which submission, also for a held prompt and after a restart. If
-   not, Skymote has to hold prompts itself and submit them one at a time.
-2. How long Pi Durable remembers an `operationId`.
+Before stage 3 was built, these were open:
+
+1. Pi Durable reports which inserted message belongs to which submission, also for a held prompt and after a restart. So
+   Skymote does not have to hold prompts itself.
+2. It remembers an `operationId` as long as the session, because it never deletes the records. So a server that keeps prompts
+   may say so with `"skymote/keepsPrompts": true` in the `_meta` of its session capabilities, and the client then repeats an
+   uncertain prompt by itself.
 3. A Connection object that sleeps still receives and forwards an update.

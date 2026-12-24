@@ -2,4 +2,5 @@
 
 mod program;
 mod remote;
+mod skymote;
 mod support;
