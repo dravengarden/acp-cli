@@ -619,7 +619,9 @@ impl App {
 
     /// Whether the work ends when the connection does.
     fn stops_work(&self) -> bool {
-        self.client.capabilities().local && self.client.session().is_some_and(Session::is_busy)
+        let sent = |o: &Outgoing| matches!(o.delivery, Delivery::Sent | Delivery::Visible);
+        let busy = self.client.session().is_some_and(Session::is_busy) || self.client.outbox().iter().any(sent);
+        self.client.capabilities().local && busy
     }
 
     /// Leave the session. If that stops work, the user has to confirm it.
@@ -660,7 +662,8 @@ impl App {
             if open.is_none_or(|(_, cwd)| cwd != s.cwd) {
                 parts.push(acp_cli_core::text::reveal(&s.cwd));
             }
-            let label = s.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| s.id.to_string());
+            let label =
+                s.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| acp_cli_core::text::reveal(&s.id.0));
             Entry { label, detail: parts.join(" · "), value: s.id.to_string() }
         };
         let entries = self.client.sessions().into_iter().flatten().map(entry).collect();

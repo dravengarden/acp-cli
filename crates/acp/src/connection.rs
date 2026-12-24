@@ -10,7 +10,7 @@ use acp_cli_core::event::{Action, Envelope, Event, Request};
 use acp_cli_core::model::{
     Activity, Answer, Capabilities, Level, Link, QuestionId, SessionEntry, SessionId, SubmissionId,
 };
-use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::{ConnectionTo, InitializeOutcome, Responder, schema};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, Error, JsonRpcRequest, LineDirection};
 use tokio::sync::mpsc;
@@ -609,6 +609,12 @@ impl Driver<'_> {
                 if let Some(schema::RequestPermissionSubject::ToolCall(subject)) = &mut request.subject {
                     for event in self.mapper.tool(&session, subject.tool_call.clone()) {
                         self.tell(Some(session.clone()), event).await?;
+                    }
+                    let call = &mut subject.tool_call;
+                    if let (true, Some(input)) =
+                        (call.raw_input.is_undefined(), self.mapper.input(&session, &call.tool_call_id))
+                    {
+                        call.raw_input = MaybeUndefined::Value(input.clone());
                     }
                 }
                 let question = question::permission(id.clone(), &request, self.mapper.cwd(&session));

@@ -261,12 +261,13 @@ impl Agent {
         self.update(&chunk(b"early \xe4\xbd"));
         self.update(
             &json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "title": "make", "kind": "execute",
-            "status": "in_progress", "content": [{"type": "terminal", "terminalId": terminal}]}),
+            "status": "in_progress", "rawInput": {"command": "make all", "cwd": "/elsewhere", "sandbox": false},
+            "content": [{"type": "terminal", "terminalId": terminal}]}),
         );
         let answer = self.ask(
             "session/request_permission",
             &json!({"sessionId": self.session, "title": "Run it?",
-            "subject": {"type": "tool_call", "toolCall": {"toolCallId": call, "rawInput": {"command": "make all"}}},
+            "subject": {"type": "tool_call", "toolCall": {"toolCallId": call}},
             "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"},
                         {"optionId": "no", "name": "No", "kind": "reject_once"}]}),
         );

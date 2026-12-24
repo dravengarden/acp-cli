@@ -419,6 +419,8 @@ fn ask(questions: &mut Vec<Question>, mut question: Question) {
                 o.label = one_line(&o.label);
                 o.detail = o.detail.as_deref().map(one_line);
             }
+        } else if let FieldKind::Text { default, .. } = &mut f.kind {
+            *default = reveal(default);
         }
     }
     questions.retain(|q| q.id != question.id);

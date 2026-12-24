@@ -135,7 +135,10 @@ async fn a_command_waits_for_permission_and_shows_its_output() {
     b.prompt("run").await;
     b.until("a question", |c| c.question().is_some()).await;
     let question = b.client.question().unwrap().1;
-    assert_eq!((question.title.as_str(), question.detail.as_deref()), ("Run it?", Some("make all")));
+    assert_eq!(
+        (question.title.as_str(), question.detail.as_deref()),
+        ("Run it?", Some("make all\ncwd: /elsewhere\nsandbox: false"))
+    );
     b.answer(Answer::Choice("yes".into())).await;
     b.until("the end", |c| stopped(c).is_some()).await;
     let calls = calls(session(&b.client));

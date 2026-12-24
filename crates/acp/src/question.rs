@@ -1,5 +1,6 @@
 //! Permissions, forms and logins as questions, and answers as responses.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use acp_cli_core::model::{
@@ -61,10 +62,18 @@ fn arguments(call: &schema::ToolCallUpdate, title: &str, cwd: &str) -> Option<St
         return Some(files.trim_end().to_owned());
     }
     match input {
-        Some(Value::Object(input)) if !input.is_empty() => match (input.get("command"), input.len()) {
-            (Some(Value::String(command)), _) => {
-                let place = input.get("cwd").and_then(Value::as_str).filter(|c| *c != cwd);
-                Some(place.map_or_else(|| command.clone(), |place| format!("{command}\nin {place}")))
+        Some(Value::Object(input)) if !input.is_empty() => match input.get("command") {
+            Some(Value::String(command)) => {
+                let mut text = command.clone();
+                // Something like a switch for the sandbox can matter as much as the command.
+                for (name, value) in input.iter().filter(|(name, value)| *name != "command" && !value.is_null()) {
+                    let _ = match value {
+                        Value::String(place) if name == "cwd" && place == cwd => Ok(()),
+                        Value::String(value) => write!(text, "\n{name}: {value}"),
+                        value => write!(text, "\n{name}: {value}"),
+                    };
+                }
+                Some(text)
             }
             _ => serde_json::to_string_pretty(input).ok(),
         },

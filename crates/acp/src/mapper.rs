@@ -38,6 +38,8 @@ struct Track {
     size: Option<u64>,
     /// Settings whose value is a boolean on the wire.
     switches: Vec<String>,
+    /// The arguments of tool calls that are not over. A permission may be asked for without repeating them.
+    inputs: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default)]
@@ -190,6 +192,12 @@ impl Mapper {
         self.sessions.get(id).map_or("", |t| &t.cwd)
     }
 
+    /// The arguments of a tool call, if the agent told them.
+    #[must_use]
+    pub fn input(&self, session: &SessionId, call: &schema::ToolCallId) -> Option<&serde_json::Value> {
+        self.sessions.get(session)?.inputs.get(&*call.0)
+    }
+
     fn track(&mut self, id: &SessionId) -> &mut Track {
         self.sessions.entry(id.clone()).or_default()
     }
@@ -197,6 +205,13 @@ impl Mapper {
     /// Also for the call that a permission is asked for.
     pub fn tool(&mut self, session: &SessionId, call: schema::ToolCallUpdate) -> Vec<Event> {
         let id = tool_id(&call.tool_call_id);
+        let inputs = &mut self.track(session).inputs;
+        if let MaybeUndefined::Value(input) = call.raw_input {
+            inputs.insert(call.tool_call_id.0.to_string(), input);
+        }
+        if call.status.value().is_some_and(|s| tool_status(s).is_final()) {
+            inputs.remove(&*call.tool_call_id.0);
+        }
         let title = match (call.title, call.name) {
             (MaybeUndefined::Value(title), _) if !title.is_empty() => Some(title),
             _ => None,
