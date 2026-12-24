@@ -143,6 +143,16 @@ async fn it_works_with_skymote() {
     other.until("the history", Client::is_ready).await;
     assert_eq!(texts(session(&other.client)), wanted);
 
+    // So much that the server asks whether it is read.
+    for n in 0..8 {
+        let text = format!("{n} {}", "long ".repeat(30_000));
+        b.prompt(text.trim()).await;
+        answered(&mut b, text.trim()).await;
+    }
+    let mut third = open(&address, Start::Resume(entry.clone()));
+    third.until("the long history", Client::is_ready).await;
+    assert_eq!(texts(session(&third.client)), texts(session(&b.client)));
+
     // Both objects sleep, although pings go on.
     let name = hook(&server, "connection/x/name").replace('/', "%2F");
     let boots =

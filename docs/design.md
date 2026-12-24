@@ -308,8 +308,8 @@ neither was logged in on the machine: edit, permission, command, end of the turn
 with a real model.
 
 Stage 3 was checked with a real Skymote in `wrangler dev`, with the scripted model of its tests, through a network that is cut on
-purpose: 70 turns, one connection lost before a prompt arrived and one after, a second client that reads the history, and a
-prompt after both objects slept. `just try-skymote <checkout>` repeats this. The keychain of macOS is only compiled, not tried.
+purpose: 70 turns, one connection lost before a prompt arrived and one after, a second client that reads the history, one
+that reads more than a megabyte, and a prompt after both objects slept. `just try-skymote <checkout>` repeats this. The keychain of macOS is only compiled, not tried.
 
 ## 10. What was proved first
 
