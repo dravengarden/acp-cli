@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::agent::home;
+use crate::support::command;
 
 fn start(home: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_acp-cli"));
@@ -96,4 +97,24 @@ fn an_interruption_stops_the_work() {
     Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
     assert_eq!(read(child.wait_with_output().unwrap()).2, Some(130));
     assert!(has("session/cancel") && has("\"cancelled\""));
+}
+
+#[test]
+fn an_image_is_sent_and_a_session_changed() {
+    let home = home(&[]);
+    std::fs::write(home.path().join("a.bin"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let (answer, besides, code) = run(home.path(), &["--image", "a.bin", "look"]);
+    assert!(answer.contains("image/png\" of 12 bytes") && code == Some(0), "{answer}{besides}");
+    let (_, besides, code) = run(home.path(), &["--image", "test", "look"]);
+    assert!(besides.contains("test: ") && code == Some(1), "{besides}");
+
+    let sessions = |arguments: &[&str]| command(home.path(), &[&["sessions"], arguments].concat());
+    let (list, _) = sessions(&["list", "-s", "test"]);
+    let id = list.split('\t').next().unwrap().to_owned();
+    assert_eq!(sessions(&["rename", "-s", "test", &id, "My title"]), (String::new(), true));
+    assert!(sessions(&["list", "-s", "test"]).0.contains("My title"));
+    let (text, done) = sessions(&["rename", "-s", "test", &id, "bad"]);
+    assert!(!done && text.contains("The title stays") && text.contains("This title is bad"), "{text}");
+    assert_eq!(sessions(&["delete", "-s", "test", &id]), (String::new(), true));
+    assert!(!sessions(&["list", "-s", "test"]).0.contains(&id));
 }

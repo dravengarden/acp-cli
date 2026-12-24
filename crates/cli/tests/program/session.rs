@@ -82,3 +82,11 @@ fn the_mouse_copies_through_the_terminal() {
     assert!(t.printed(b"\x1b]52;c;UXVlc3Rpb24=\x07"));
     t.quit();
 }
+
+#[test]
+fn links_are_for_the_terminal_to_open() {
+    let mut t = Terminal::start(&["demo", "--history", "5"], 100, 40);
+    t.sees("Ask the agent");
+    assert!(t.printed(b";https://example.com/guide\x1b\\"), "{}", t.text());
+    t.quit();
+}

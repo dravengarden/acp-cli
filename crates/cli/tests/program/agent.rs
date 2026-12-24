@@ -133,3 +133,29 @@ fn problems_are_named_without_the_interface() {
     let (text, good) = command(old.path(), &["servers", "test", "other"]);
     assert!(!good && text.contains("saved are test"), "{text}");
 }
+
+#[test]
+fn prompts_and_keys_are_those_of_the_user() {
+    let home = home(&[]);
+    let mut t = open(home.path(), &["test"]);
+    t.send("hello again\r");
+    t.sees("You said hello again.");
+    t.quit();
+    let config = home.path().join("config/acp-cli/config.toml");
+    let servers = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{servers}\n[interface]\nvim = true\nkeys.history = \"f4\"\n")).unwrap();
+    let mut t = open(home.path(), &["test"]);
+    t.send("\x1bOS");
+    t.sees("Earlier prompts");
+    t.sees("› hello again");
+    t.send("\r\x1b");
+    t.sees("NORMAL");
+    t.send("bD\r");
+    t.sees("You said hello.");
+    t.quit();
+
+    std::fs::write(&config, format!("{servers}\n[interface.keys]\nhistory = \"ctrl+c\"\n")).unwrap();
+    let mut t = Terminal::start_in(home.path(), &["test"], 100, 30);
+    t.sees("needed for something else");
+    assert!(!t.child.wait().unwrap().success() && t.text().contains("config.toml"), "{}", t.text());
+}
