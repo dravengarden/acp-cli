@@ -892,6 +892,10 @@ impl Driver<'_> {
             },
             Incoming::Renamed(id, Ok(response)) => {
                 if self.root.as_ref() == Some(&id) {
+                    if let Some(open) = &mut self.course.open {
+                        // It is opened with this title again after a lost connection.
+                        open.title = Some(response.title.clone());
+                    }
                     self.tell(Some(id), Event::Title { title: Some(response.title) }).await?;
                 }
                 self.changed("", None).await

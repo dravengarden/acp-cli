@@ -433,11 +433,7 @@ impl Console {
                 place.clear(self.terminal.backend_mut(), size)?;
                 app.reprint();
             }
-            let mut rows = app.finished(size.0, false);
-            if lost {
-                // The rest is still above.
-                rows.drain(..rows.len().saturating_sub(usize::from(size.1)));
-            }
+            let rows = app.finished(size.0, false);
             let height = app.wanted(size.0, now);
             if !rows.is_empty() || height != place.height {
                 let area = place.make_room(self.terminal.backend_mut(), &rows, height, self.theme.links)?;

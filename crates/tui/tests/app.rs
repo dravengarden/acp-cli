@@ -633,7 +633,9 @@ fn a_session_gets_another_title_and_another_one_is_deleted() {
     b.press(KeyCode::Enter);
     assert!(b.sees("About other"), "back in the list");
     b.press(KeyCode::Down);
+    list(&mut b);
     delete(&mut b);
+    assert!(b.sees("Delete on the server: About other"), "a new list does not select another one");
     b.press(KeyCode::Down);
     assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Delete { session: "other".into() }));
     notice(&mut b, "The session was not deleted: another one is a copy of it, and both would be lost");
@@ -718,6 +720,16 @@ fn images_are_sent_with_their_marks() {
     assert!(b.sees("› [Image #4] [Image #5]"));
     let effects = b.press(KeyCode::Enter);
     assert!(matches!(sent(&effects), Some(Action::Prompt { images, .. }) if images.len() == 2));
+
+    // The history does not promise one that is gone.
+    b.app.attach(Some(image("four")), b.now);
+    b.write("look");
+    b.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    b.write("other");
+    b.press(KeyCode::Enter);
+    b.press(KeyCode::Up);
+    b.press(KeyCode::Up);
+    assert!(b.sees("› [Earlier image #6] look"));
 }
 
 // The whole screen for one entry.

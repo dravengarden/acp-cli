@@ -2,21 +2,22 @@
 
 mod draw;
 mod popup;
+mod printed;
 
 use std::time::{Duration, Instant};
 
 use acp_cli_core::event::{Envelope, Event as ServerEvent, Request};
-use acp_cli_core::model::{Activity, Answer, ChoiceKind, Image, ItemId, Link, QuestionId, SessionId, SubmissionId};
+use acp_cli_core::model::{Activity, Answer, ChoiceKind, Image, Link, QuestionId, SessionId, SubmissionId};
 use acp_cli_core::state::{Client, Delivery, Outgoing, Session};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use self::popup::Popup;
 pub(crate) use self::popup::ago;
+use self::printed::Printed;
 use crate::card::Card;
 use crate::composer::{Composer, without_images};
 use crate::keys::{Does, Keys};
 use crate::picker::Picker;
-use crate::rows::Row;
 use crate::theme::Theme;
 use crate::view::{Click, Content, View};
 use crate::viewer::{Did, Viewer};
@@ -31,9 +32,6 @@ const LEAVING: Duration = Duration::from_secs(2);
 const TWICE: Duration = Duration::from_millis(800);
 /// Lines per step of the mouse wheel.
 const WHEEL: isize = 3;
-
-/// Entries of a long session that are printed at its start if it is shown without a screen of its own.
-const PRINTED: usize = 100;
 
 /// Something the host has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,16 +87,6 @@ pub struct Options {
 struct Toast {
     text: String,
     until: Instant,
-}
-
-/// What was printed above the interface, if it has no screen of its own.
-#[derive(Default)]
-struct Printed {
-    session: Option<SessionId>,
-    entries: usize,
-    last: Option<ItemId>,
-    /// Rows of the whole terminal.
-    screen: u16,
 }
 
 pub struct App {
@@ -746,71 +734,6 @@ impl App {
         self.unwatch();
         self.view.to_end();
         effects.extend([Effect::Send(request), Effect::Remember(remembered)]);
-    }
-
-    // Without a screen of its own: what is finished goes to the terminal, and the rest is drawn below it.
-
-    /// The interface has no screen of its own, but the last rows of one with this many.
-    pub(crate) fn inline(&mut self, screen: u16) {
-        self.printed.get_or_insert_default().screen = screen;
-    }
-
-    /// Forget that the last entries were printed, because the terminal has lost them.
-    pub(crate) fn reprint(&mut self) {
-        if let Some(printed) = &mut self.printed {
-            *printed = Printed { screen: printed.screen, ..Printed::default() };
-        }
-    }
-
-    /// Whether it needs the whole screen now.
-    #[must_use]
-    pub(crate) fn is_full(&self) -> bool {
-        self.viewer.is_some()
-    }
-
-    /// Rows that will not change any more, each of them once. `all` takes the others, too, because this is the end.
-    pub(crate) fn finished(&mut self, width: u16, all: bool) -> Vec<Row> {
-        let mut rows = Vec::new();
-        // The view of a subagent is a view of its own.
-        let (Some(printed), None) = (&mut self.printed, &self.watched) else { return rows };
-        let Some(session) = self.client.session() else { return rows };
-        let content = Content { transcript: &session.transcript, busy: session.is_busy(), theme: &self.theme };
-        let t = &session.transcript;
-        let note = |text: String| Row::new(ratatui::text::Line::styled(text, self.theme.dim));
-        if printed.session.as_ref() != Some(&session.id) {
-            if printed.session.is_some() {
-                rows.extend([Row::default(), note("  Another session".into())]);
-            }
-            (printed.session, printed.entries, printed.last) = (Some(session.id.clone()), 0, None);
-        } else if let Some(last) = &printed.last
-            && t.id(printed.entries - 1) != Some(last)
-        {
-            // It went back, or has names of its own after a new start.
-            let back = t.len() < printed.entries;
-            printed.entries = t.position(last).map_or(printed.entries.min(t.len()), |at| at + 1);
-            if back {
-                rows.extend([Row::default(), note("  The conversation goes on from an earlier message".into())]);
-            }
-        }
-        let runs = |at: &usize| matches!(t.get(*at).as_deref(), Some(acp_cli_core::model::Item::Tool(c)) if !c.status.is_final());
-        let until = if content.busy && !all {
-            (printed.entries..t.len()).find(runs).unwrap_or(t.len()).min(t.len().saturating_sub(1))
-        } else {
-            t.len()
-        };
-        if until > printed.entries + PRINTED {
-            let hidden = until - PRINTED - printed.entries;
-            let key = self.options.keys.name(Does::View);
-            rows.push(note(format!("  … {hidden} earlier entries. {key} shows all")));
-            printed.entries += hidden;
-        }
-        for at in printed.entries..until {
-            rows.extend(self.view.rows(content, at, width));
-        }
-        printed.entries = printed.entries.max(until);
-        printed.last = printed.entries.checked_sub(1).and_then(|at| t.id(at)).cloned();
-        self.view.skip(printed.entries);
-        rows
     }
 }
 

@@ -1,9 +1,11 @@
 //! Lines cut to the width of the screen.
 
+use std::borrow::Cow;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::sync::Arc;
 
+use acp_cli_core::text::clean;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -135,6 +137,11 @@ fn hang(cells: &[Cell]) -> usize {
 pub fn wrap(line: &Line<'_>, links: &[Link], width: usize, out: &mut Vec<Row>) {
     let width = width.max(1);
     let base = line.style;
+    // Markdown can write a control character as an entity, so that it was not there when the text came in.
+    if line.spans.iter().any(|s| matches!(clean(&s.content), Cow::Owned(_))) {
+        let spans = line.spans.iter().map(|s| Span::styled(clean(&s.content).into_owned(), s.style));
+        return wrap(&Line::from(spans.collect::<Vec<_>>()).style(base), links, width, out);
+    }
     let has_tab = line.spans.iter().any(|s| s.content.contains('\t'));
     if !has_tab && line.width() <= width {
         let spans =
@@ -249,6 +256,13 @@ mod tests {
     #[test]
     fn wide_characters_fit_in_one_column() {
         assert_eq!(cut("问题", 1), ["问", "题"]);
+    }
+
+    #[test]
+    fn what_controls_the_terminal_is_removed() {
+        let mut rows = Vec::new();
+        wrap(&Line::from("a\u{1b}]52;c;cHduZWQ=\u{7}b\u{1b}"), &[], 80, &mut rows);
+        assert_eq!(rows[0].line.to_string(), "ab");
     }
 
     #[test]

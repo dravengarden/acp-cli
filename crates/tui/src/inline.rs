@@ -3,6 +3,7 @@
 
 use std::io::{self, Write};
 
+use acp_cli_core::text::clean;
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::style::{Print, PrintStyledContent};
@@ -52,7 +53,7 @@ impl Place {
         let (columns, screen) = self.size;
         queue!(out, MoveTo(0, self.top), Clear(ClearType::FromCursorDown))?;
         for row in rows {
-            print(out, row, links)?;
+            print(out, row, usize::from(columns), links)?;
         }
         // The terminal moves everything up when it gets a new line at its end.
         for _ in 1..height {
@@ -77,7 +78,8 @@ impl Place {
     }
 }
 
-fn print(out: &mut impl Write, row: &Row, links: bool) -> io::Result<()> {
+/// Exactly one row: what does not fit would make the terminal start another one, which nobody has counted.
+fn print(out: &mut impl Write, row: &Row, columns: usize, links: bool) -> io::Result<()> {
     let fill = Style::new().patch(row.fill);
     if fill.bg.is_some() {
         // The background goes on to the edge without spaces that would be copied. A full line must not be cleared after it.
@@ -86,10 +88,14 @@ fn print(out: &mut impl Write, row: &Row, links: bool) -> io::Result<()> {
     }
     let link = |x: usize| row.links.iter().find(|(c, to)| links && c.contains(&x) && is_web(to)).map(|(_, to)| to);
     let mut x = 0;
-    for span in &row.line.spans {
+    'row: for span in &row.line.spans {
         let style = fill.patch(row.line.style).patch(span.style).into_crossterm();
         let mut start = (0, link(x));
         for (at, g) in span.content.grapheme_indices(true) {
+            if x + g.width() > columns {
+                part(out, &span.content[start.0..at], style, start.1)?;
+                break 'row;
+            }
             let now = link(x);
             if now != start.1 {
                 part(out, &span.content[start.0..at], style, start.1)?;
@@ -108,6 +114,8 @@ fn part(
     style: crossterm::style::ContentStyle,
     link: Option<&std::sync::Arc<str>>,
 ) -> io::Result<()> {
+    // Nothing draws this into cells, which would drop what controls the terminal.
+    let text = clean(text);
     if text.is_empty() {
         return Ok(());
     }
@@ -119,4 +127,30 @@ fn part(
         queue!(out, Print(CLOSE))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn printed(row: &Row, columns: u16) -> String {
+        let mut place = Place { size: (columns, 10), ..Place::default() };
+        let mut out = Vec::new();
+        place.make_room(&mut out, std::slice::from_ref(row), 1, true).unwrap();
+        assert_eq!(place.top, 1);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_row_cannot_control_the_terminal() {
+        let out = printed(&Row::new("a\u{1b}]52;c;cHduZWQ=\u{7}\u{9b}2Jb"), 80);
+        assert!(!out.contains("52;c") && !out.contains(['\u{7}', '\u{9b}']), "{out:?}");
+    }
+
+    #[test]
+    fn a_row_stays_one_row() {
+        assert!(printed(&Row::new("aaaaaaaa bbbbbbbbb  "), 18).contains("bbbbbbbbb"));
+        assert!(!printed(&Row::new("aaaaaaaa bbbbbbbbb  "), 18).contains("bbbbbbbbb "));
+        assert!(!printed(&Row::new("问候语"), 5).contains('语'));
+    }
 }

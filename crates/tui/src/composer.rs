@@ -106,6 +106,10 @@ impl Composer {
         self.remember(&text);
         let next = self.stash.take().unwrap_or_default();
         self.images.retain(|(mark, _)| next.contains(mark));
+        // A draft that was removed is remembered with its marks, and their images are gone now.
+        for old in self.history.iter_mut().filter(|old| image_mark(old).is_some()) {
+            *old = without_images(old);
+        }
         self.set(&next);
         self.editor.clear_history();
         text

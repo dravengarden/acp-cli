@@ -19,6 +19,9 @@ pub struct Vim {
     kept: (String, bool),
 }
 
+/// Bytes that are put at once.
+const LONGEST: usize = 1 << 20;
+
 /// What became of a key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Handled {
@@ -54,7 +57,7 @@ impl Vim {
                 return Handled::No;
             }
             self.normal = true;
-            let (text, at) = (editor.text(), editor.cursor());
+            let (text, at) = (&*seen(editor), editor.cursor());
             let line = start_of_line(text, at);
             editor.set_cursor(left(text, at).max(line));
             return Handled::Yes;
@@ -74,7 +77,7 @@ impl Vim {
                 Handled::Yes
             }
             KeyCode::Backspace => {
-                editor.set_cursor(left(editor.text(), editor.cursor()));
+                editor.set_cursor(left(&seen(editor), editor.cursor()));
                 Handled::Yes
             }
             _ => Handled::No,
@@ -86,7 +89,8 @@ impl Vim {
             self.waiting = None;
             let count = std::mem::take(&mut self.count).max(1);
             let at = editor.cursor();
-            let line = &editor.text()[at..end_of_line(editor.text(), at)];
+            let text = seen(editor);
+            let line = &text[at..end_of_line(&text, at)];
             let end = line.grapheme_indices(true).nth(count - 1).map(|(n, g)| at + n + g.len());
             if let Some(end) = end {
                 editor.replace_range(at..end, &c.to_string().repeat(count));
@@ -107,7 +111,7 @@ impl Vim {
                     self.count = count;
                 }
             }
-            (Some('g'), 'g') => editor.set_cursor(line_start(editor.text(), self.outer.max(1) - 1)),
+            (Some('g'), 'g') => editor.set_cursor(line_start(&seen(editor), self.outer.max(1) - 1)),
             (Some(operator @ ('d' | 'c' | 'y')), c) => {
                 let times = count.max(1) * std::mem::take(&mut self.outer).max(1);
                 self.operate(operator, c, times, count > 0, editor);
@@ -118,13 +122,10 @@ impl Vim {
     }
 
     fn operate(&mut self, operator: char, c: char, times: usize, counted: bool, editor: &mut TextArea) {
-        let (text, at) = (editor.text(), editor.cursor());
+        let (text, at) = (&*seen(editor), editor.cursor());
         let motion = match c {
             c if c == operator => {
-                let mut to = at;
-                for _ in 1..times {
-                    to = next_line(text, to).unwrap_or(to);
-                }
+                let to = repeat(times - 1, at, |at| next_line(text, at).unwrap_or(at));
                 Motion { to, inclusive: false, lines: true }
             }
             // It changes the word and not the space behind it.
@@ -141,8 +142,8 @@ impl Vim {
     }
 
     fn apply(&mut self, operator: char, range: Range<usize>, lines: bool, editor: &mut TextArea) {
-        let text = editor.text();
-        self.kept = (text[range.clone()].trim_end_matches(if lines { '\n' } else { '\0' }).to_owned(), lines);
+        let text = &*seen(editor);
+        self.kept = (editor.text()[range.clone()].trim_end_matches(if lines { '\n' } else { '\0' }).to_owned(), lines);
         match operator {
             'y' => editor.set_cursor(range.start),
             'd' if lines => {
@@ -150,7 +151,9 @@ impl Vim {
                 let last = range.end == text.len() && !text[range.clone()].ends_with('\n');
                 let start = if last { range.start.saturating_sub(1) } else { range.start };
                 editor.replace_range(start..range.end, "");
-                let to = start_of_line(editor.text(), start.min(editor.text().len()));
+                // More may be gone, because a mark goes as a whole.
+                editor.set_cursor(start);
+                let to = start_of_line(&seen(editor), editor.cursor());
                 editor.set_cursor(to);
             }
             _ => {
@@ -165,12 +168,12 @@ impl Vim {
 
     fn simple(&mut self, c: char, count: usize, editor: &mut TextArea) {
         let times = count.max(1);
-        let (text, at) = (editor.text(), editor.cursor());
+        let (text, at) = (&*seen(editor), editor.cursor());
         let (start, end) = (start_of_line(text, at), end_of_line(text, at));
         match c {
             'i' => self.normal = false,
             'a' => {
-                editor.set_cursor(right(text, at).min(end));
+                forward(editor, right(text, at).min(end));
                 self.normal = false;
             }
             'I' => {
@@ -208,7 +211,11 @@ impl Vim {
             'p' | 'P' => self.put(c == 'p', times, editor),
             c => {
                 if let Some(motion) = motion(text, at, c, times, count > 0) {
-                    editor.set_cursor(motion.to);
+                    if motion.to > at {
+                        forward(editor, motion.to)
+                    } else {
+                        editor.set_cursor(motion.to)
+                    }
                     self.stay(editor);
                 }
             }
@@ -220,7 +227,9 @@ impl Vim {
         if kept.is_empty() && !lines {
             return;
         }
-        let (text, at) = (editor.text(), editor.cursor());
+        // More than this is a mistake.
+        let times = times.min(1 + LONGEST / (kept.len() + 1));
+        let (text, at) = (&*seen(editor), editor.cursor());
         let end = end_of_line(text, at);
         if *lines {
             let all = vec![kept.as_str(); times].join("\n");
@@ -236,16 +245,39 @@ impl Vim {
             let place = if after { right(text, at).min(end) } else { at };
             let all = kept.repeat(times);
             editor.replace_range(place..place, &all);
-            editor.set_cursor(left(editor.text(), place + all.len()));
+            editor.set_cursor(left(&seen(editor), place + all.len()));
         }
     }
 
     /// The cursor stands on a character and not behind the line.
     fn stay(&self, editor: &mut TextArea) {
-        let (text, at) = (editor.text(), editor.cursor());
+        let (text, at) = (&*seen(editor), editor.cursor());
         if self.normal && at == end_of_line(text, at) {
             editor.set_cursor(left(text, at).max(start_of_line(text, at)));
         }
+    }
+}
+
+/// The text in which a mark, whatever it stands for, is a part of one line.
+fn seen(editor: &TextArea) -> String {
+    let mut text = editor.text().to_owned();
+    for mark in editor.elements() {
+        let range = mark.range.clone();
+        if text[range.clone()].contains('\n') {
+            let part = text[range.clone()].replace('\n', "x");
+            text.replace_range(range, &part);
+        }
+    }
+    text
+}
+
+/// Move on, also past a mark, inside which the cursor cannot be.
+fn forward(editor: &mut TextArea, to: usize) {
+    let at = editor.cursor();
+    editor.set_cursor(to);
+    if editor.cursor() <= at {
+        let end = editor.elements().iter().map(|e| &e.range).find(|r| r.contains(&at)).map_or(at, |r| r.end);
+        editor.set_cursor(end);
     }
 }
 
@@ -434,5 +466,28 @@ mod tests {
         ] {
             assert_eq!(run(text, keys), wanted, "{text:?} {keys}");
         }
+    }
+
+    #[test]
+    fn a_mark_is_one_character() {
+        let paste = "问\n".repeat(20);
+        let start = |keys: &str| {
+            let (mut vim, mut editor) = (Vim { normal: true, ..Vim::default() }, TextArea::new());
+            editor.set_text("a\nb");
+            editor.set_cursor(3);
+            editor.insert_element(&paste, xai_ratatui_textarea::ElementKind(1), None);
+            editor.insert_str("z\n中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中");
+            for c in keys.chars() {
+                vim.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut editor);
+            }
+            (editor.text().to_owned(), editor.cursor())
+        };
+        let chinese = "中".repeat(30);
+        assert_eq!(start("k0dd"), (format!("a\n{chinese}"), 2));
+        assert_eq!(start("k$dd"), (format!("a\n{chinese}"), 2));
+        assert_eq!(start("k0l").1, 3);
+        assert_eq!(start("k0ll").1, 3 + paste.len());
+        assert_eq!(start("k0lx").0, format!("a\nbz\n{chinese}"));
+        assert_eq!(start("9999d9999d").0, format!("a\nb{paste}z"));
     }
 }

@@ -30,8 +30,8 @@ pub(super) enum Popup {
     Rewind(String),
     /// Subagents to look at.
     Agents(String),
-    /// Whether to delete a session.
-    Delete(SessionId),
+    /// Whether to delete a session, with its name in the list.
+    Delete(SessionId, String),
     /// The user wants something that stops the work.
     Leave(Leave),
 }
@@ -60,7 +60,7 @@ impl Popup {
             Self::Sessions { query, .. } => format!("Sessions: {query}▏"),
             Self::Rewind(query) => format!("Go back to before: {query}▏"),
             Self::Agents(query) => format!("Subagents: {query}▏"),
-            Self::Delete(_) => "Delete this session on the server".into(),
+            Self::Delete(_, name) => format!("Delete on the server: {name}"),
             Self::Leave(_) => "The agent is working, and leaving stops it".into(),
         }
     }
@@ -240,11 +240,11 @@ impl App {
     /// Ask whether the selected session shall be deleted.
     fn ask_to_delete(&mut self, now: Instant) {
         let Some((_, picker)) = &self.popup else { return };
-        let Some(id) = picker.current().map(|e| SessionId(e.value.clone())) else { return };
+        let Some((id, name)) = picker.current().map(|e| (SessionId(e.value.clone()), e.label.clone())) else { return };
         if self.client.session().is_some_and(|s| s.id == id) {
             return self.toast("This session is open", now);
         }
-        self.popup = Some((Popup::Delete(id), confirm("Keep it", "Delete it for good")));
+        self.popup = Some((Popup::Delete(id, name), confirm("Keep it", "Delete it for good")));
     }
 
     /// Show the sessions that were listed.
@@ -265,11 +265,14 @@ impl App {
             Entry { label, detail: parts.join(" · "), value: s.id.to_string() }
         };
         let entries = self.client.sessions().into_iter().flatten().map(entry).collect();
-        let query = match self.popup.take() {
-            Some((Popup::Sessions { query, .. }, _)) => query,
-            _ => String::new(),
+        let (query, selected) = match self.popup.take() {
+            Some((Popup::Sessions { query, .. }, picker)) => (query, picker.current().map(|e| e.value.clone())),
+            _ => (String::new(), None),
         };
-        let picker = Picker::new(entries, &query);
+        let mut picker = Picker::new(entries, &query);
+        if let Some(selected) = selected {
+            picker.select(&selected);
+        }
         self.popup = Some((Popup::Sessions { query, loading: false }, picker));
     }
 
@@ -398,7 +401,7 @@ impl App {
                 | Popup::Values { query, .. }
                 | Popup::Sessions { query, .. }) = popup
                 else {
-                    return matches!(popup, Popup::Leave(_) | Popup::Delete(_));
+                    return matches!(popup, Popup::Leave(_) | Popup::Delete(..));
                 };
                 match code {
                     KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -458,7 +461,7 @@ impl App {
                 None => self.toast("Not connected", now),
             },
             Popup::Agents(_) => self.watch(SessionId(entry.value.clone())),
-            Popup::Delete(id) if !entry.value.is_empty() => match self.client.delete(&id) {
+            Popup::Delete(id, _) if !entry.value.is_empty() => match self.client.delete(&id) {
                 Some(request) => {
                     effects.push(Effect::Send(request));
                     self.popup =
@@ -466,7 +469,7 @@ impl App {
                 }
                 None => self.toast("Not connected", now),
             },
-            Popup::Delete(_) => self.show_sessions(),
+            Popup::Delete(..) => self.show_sessions(),
             Popup::Leave(leave) if !entry.value.is_empty() => self.leave_now(leave, now, effects),
             Popup::Leave(_) => {}
         }

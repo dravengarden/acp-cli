@@ -147,6 +147,11 @@ async fn a_crash_leaves_the_prompt_open_and_the_session_comes_back() {
     let mut b = Bench::start(home.path(), Start::New, &[]);
     b.ready().await;
     b.turn("hello").await;
+    let id = session(&b.client).id.clone();
+    let request = b.client.rename(&id, "Renamed");
+    b.send(request).await;
+    let renamed = |c: &Client| session(c).title.as_deref() == Some("Renamed");
+    b.until("the title", renamed).await;
     b.prompt("crash").await;
     b.until("the failure", |c| matches!(c.link(), Link::Failed { .. })).await;
     let Link::Failed { reason } = b.client.link() else { unreachable!() };
@@ -156,6 +161,7 @@ async fn a_crash_leaves_the_prompt_open_and_the_session_comes_back() {
     b.send(b.client.reconnect()).await;
     b.ready().await;
     assert_eq!(b.client.outbox()[0].delivery, Delivery::Unknown, "only the user can decide");
+    assert!(renamed(&b.client), "the agent does not repeat the title");
     let lost = b.client.outbox()[0].submission.clone();
     assert_eq!(texts(session(&b.client)).iter().filter(|t| *t == "You said **hello**.").count(), 1);
     b.prompt("again").await;
