@@ -191,7 +191,8 @@ impl Agent {
     }
 
     fn locked(&self) -> bool {
-        (self.has("--login") || self.has("--terminal-login")) && !PathBuf::from("logged-in").exists()
+        (self.has("--login") || self.has("--terminal-login") || self.has("--locked"))
+            && !PathBuf::from("logged-in").exists()
     }
 
     fn resume(&mut self, request: &Value) {

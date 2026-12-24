@@ -28,7 +28,8 @@ pub type Token = Pin<Box<dyn Future<Output = io::Result<Option<Secret>>> + Send>
 
 /// Whoever knows the token of a server.
 pub trait Credentials: fmt::Debug + Send + Sync + 'static {
-    /// The token for this origin, such as `wss://example.com`. It is asked for each connection, so it may change.
+    /// The token for this origin, such as `wss://example.com`. It is asked for each connection, so it may change. An error
+    /// counts as temporary, like a network that is down.
     fn token(&self, origin: &str) -> Token;
 
     /// The server took this token, which the user typed.
@@ -88,7 +89,7 @@ impl Remote {
         let source = self.credentials.source();
         let token = match typed.clone() {
             Some(token) => Some(token),
-            None => self.credentials.token(&origin).await.map_err(|e| Refusal::Never(e.to_string()))?,
+            None => self.credentials.token(&origin).await.map_err(|e| Refusal::Now(e.to_string()))?,
         };
         let opened = timeout(PATIENCE, connect(&self.address, token.as_ref())).await;
         let socket = match opened.unwrap_or_else(|_| Err(Refusal::Now("The server does not answer".into()))) {

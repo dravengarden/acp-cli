@@ -191,6 +191,12 @@ impl Store {
     /// If the name is not possible or taken, or the file cannot be changed.
     pub fn save(&self, old: Option<&str>, server: &Server) -> io::Result<()> {
         check_name(&server.name)?;
+        let after = match &server.target {
+            Target::Url(url) => origin(url).ok(),
+            Target::Command(_) => None,
+        };
+        let mut before = None;
+        let vault = self.vault().lock()?;
         self.change_config(|document| {
             let servers = document.entry("servers").or_insert_with(|| {
                 let mut table = Table::new();
@@ -209,7 +215,7 @@ impl Store {
                 None => Item::Table(Table::new()),
             };
             let fields = entry.as_table_like_mut().ok_or_else(|| self.wrong("a server is not a table"))?;
-            let before = origin_of(fields);
+            before = origin_of(fields);
             fields.remove("command");
             fields.remove("url");
             match &server.target {
@@ -217,7 +223,7 @@ impl Store {
                 Target::Url(url) => fields.insert("url", value(url)),
             };
             // A token goes only where the user meant it to go.
-            if before != origin_of(fields) {
+            if before != after {
                 fields.remove(TOKEN_ENV);
                 fields.remove(TOKEN_COMMAND);
             }
@@ -227,17 +233,23 @@ impl Store {
             {
                 *default = value(&server.name);
             }
-            Ok(())
-        })?;
-        match old {
-            Some(old) if old != server.name => {
-                self.vault().rename(old, &server.name)?;
-                self.change_notes(|all| {
-                    if let Some(notes) = all.remove(old) {
-                        all.insert(server.name.clone(), notes);
-                    }
-                })
+            // Before the configuration names the new place, so that a crash leaves nothing that somebody would use.
+            match &after {
+                Some(_) if before == after => vault.copy(old, &server.name),
+                Some(_) => vault.remove(&server.name).map(drop),
+                None => Ok(()),
             }
+        })?;
+        if let Some(old) = old.filter(|o| before.is_some() && (*o != server.name || before != after)) {
+            vault.remove(old)?;
+        }
+        drop(vault);
+        match old {
+            Some(old) if old != server.name => self.change_notes(|all| {
+                if let Some(notes) = all.remove(old) {
+                    all.insert(server.name.clone(), notes);
+                }
+            }),
             _ => Ok(()),
         }
     }
@@ -245,6 +257,7 @@ impl Store {
     /// # Errors
     /// If the file cannot be changed.
     pub fn remove(&self, name: &str) -> io::Result<()> {
+        let vault = self.vault().lock()?;
         self.change_config(|document| {
             if let Some(servers) = document.get_mut("servers").and_then(Item::as_table_like_mut) {
                 servers.remove(name);
@@ -254,8 +267,8 @@ impl Store {
             }
             Ok(())
         })?;
-        // Only now, so that a login at the same time either sees that the server is gone or is removed here.
-        self.vault().remove(name)?;
+        vault.remove(name)?;
+        drop(vault);
         self.change_notes(|all| drop(all.remove(name)))
     }
 
@@ -286,7 +299,10 @@ impl Store {
     /// # Errors
     /// If it cannot be stored, or the server was removed or changed since.
     pub fn log_in(&self, name: &str, origin: &str, token: &Secret) -> io::Result<()> {
-        self.vault().put(name, origin, token, || same_server(&self.read_config()?, name, origin).map(drop))
+        let vault = self.vault().lock()?;
+        // Nobody removes or changes it now.
+        same_server(&self.read_config()?, name, origin)?;
+        vault.put(name, origin, token)
     }
 
     /// Forget the token. Returns whether there was one.
@@ -294,7 +310,7 @@ impl Store {
     /// # Errors
     /// If the file cannot be changed.
     pub fn log_out(&self, name: &str) -> io::Result<bool> {
-        self.vault().remove(name)
+        self.vault().lock()?.remove(name)
     }
 
     fn vault(&self) -> Vault {

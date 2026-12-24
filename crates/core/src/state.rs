@@ -54,6 +54,8 @@ pub struct Outgoing {
     pub submission: SubmissionId,
     pub text: String,
     pub delivery: Delivery,
+    /// The user stopped the work since. Then only the user sends it again.
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +248,8 @@ impl Client {
         } else {
             self.children.clear();
             self.replays.clear();
-            self.outbox.clear();
+            // What was certainly not sent is still the user's.
+            self.outbox.retain(|o| matches!(o.delivery, Delivery::Refused(_)));
             self.root = Some(Session::new(id, None, title, cwd));
         }
     }
@@ -279,7 +282,12 @@ impl Client {
             return None;
         }
         let submission = SubmissionId(uuid::Uuid::new_v4().to_string());
-        self.outbox.push(Outgoing { submission: submission.clone(), text: text.to_owned(), delivery: Delivery::Sent });
+        self.outbox.push(Outgoing {
+            submission: submission.clone(),
+            text: text.to_owned(),
+            delivery: Delivery::Sent,
+            stopped: false,
+        });
         self.request(Action::Prompt { submission, text: text.to_owned() })
     }
 
@@ -292,7 +300,7 @@ impl Client {
         if matches!(o.delivery, Delivery::Sent | Delivery::Visible) {
             return None;
         }
-        o.delivery = Delivery::Sent;
+        (o.delivery, o.stopped) = (Delivery::Sent, false);
         let action = Action::Prompt { submission: o.submission.clone(), text: o.text.clone() };
         self.request(action)
     }
@@ -302,8 +310,12 @@ impl Client {
         if !self.capabilities.keeps_submissions || !self.is_ready() {
             return Vec::new();
         }
-        let ids: Vec<_> =
-            self.outbox.iter().filter(|o| o.delivery == Delivery::Unknown).map(|o| o.submission.clone()).collect();
+        let ids: Vec<_> = self
+            .outbox
+            .iter()
+            .filter(|o| o.delivery == Delivery::Unknown && !o.stopped)
+            .map(|o| o.submission.clone())
+            .collect();
         ids.iter().filter_map(|id| self.resend(id)).collect()
     }
 
@@ -316,10 +328,13 @@ impl Client {
     }
 
     /// Stop the current work, if there is any.
-    #[must_use]
-    pub fn cancel(&self) -> Option<Request> {
+    pub fn cancel(&mut self) -> Option<Request> {
         let busy = self.session()?.is_busy() || self.outbox.iter().any(|o| o.delivery == Delivery::Sent);
-        if busy && self.is_ready() { self.request(Action::Cancel) } else { None }
+        if !busy || !self.is_ready() {
+            return None;
+        }
+        self.outbox.iter_mut().for_each(|o| o.stopped = true);
+        self.request(Action::Cancel)
     }
 
     /// Answer a question. It disappears at once, so that it cannot be answered twice.

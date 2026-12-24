@@ -96,8 +96,9 @@ Several processes share these files:
 - Configuration written by the user and data written by the picker (last use, account label) are separate files.
 - Every change takes a cross-process lock, reads the file again, applies only its own change, and replaces the file.
 - The tokens are in a third file, `credentials.json`, with a lock of its own. A login reads the configuration again while it
-  holds that lock, and a removal changes the configuration first. So a login that ends late cannot bring back the token of a
-  server that was removed or got another origin.
+  holds that lock, and a change of the configuration that concerns a token holds both, this one first. So a login that ends
+  late cannot bring back the token of a server that was removed or got another origin.
+- A crash in between can leave a token that no server uses. A server that is added or renamed never takes such a one over.
 - Tokens that are refreshed come with stage 5. Then a stored token also gets a generation: whoever holds the lock reads it
   again, and uses a new one instead of refreshing. A late refresh cannot undo a logout. If a refresh may have succeeded
   without being saved, the old token is not tried again, and the user logs in.
@@ -110,6 +111,9 @@ Several processes share these files:
   This starts only after the address has worked once in this process; before that, it is more likely wrong than broken, and
   the client says so and waits. A rejected credential goes to `needs_login` and is not retried. A crashed stdio agent is
   restarted only on request.
+- `/reconnect` ends a wait and also an attempt that hangs. A server that says nothing for 45 seconds while a session is being opened
+  counts as lost, too.
+- A prompt that the user has stopped is never repeated by itself.
 - The client pings every 20 seconds. If nothing at all arrives after two pings, the connection counts as lost. A ping does not
   wake a sleeping Skymote.
 - After a reconnect the client initializes again and resumes the open session with its original working directory and full
@@ -236,7 +240,8 @@ Client rules:
 
 - A credential is bound to one server profile and its exact origin. It is never sent after a redirect to another origin;
   no redirect is followed at all.
-- `wss` only, except on loopback. Secrets never appear in a URL, an argument, a log or an error.
+- `wss` only, except on loopback. There, another user of the machine could listen while the server is not running, so this is for
+  development. Secrets never appear in a URL, an argument, a log or an error.
 - Storage: macOS Keychain; otherwise a `0600` file in a `0700` directory. An environment variable or a command can supply it,
   and then the client never asks for one.
 - A typed token is stored only after the server has accepted it.

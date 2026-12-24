@@ -95,6 +95,13 @@ fn a_server_that_remembers_submissions_gets_them_again() {
     c.apply(link(2, Link::Ready));
     assert_eq!(c.resend_safely().len(), 1);
     assert!(c.resend_safely().is_empty());
+
+    // What the user has stopped does not start by itself.
+    c.cancel().unwrap();
+    c.apply(link(3, Link::Ready));
+    assert!(c.resend_safely().is_empty());
+    let id = c.outbox()[0].submission.clone();
+    assert!(c.resend(&id).is_some());
 }
 
 #[test]

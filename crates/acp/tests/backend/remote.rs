@@ -44,6 +44,11 @@ impl Server {
         Bench::of(self.agent(&Arc::default(), start))
     }
 
+    /// Leave a file that tells it what to do.
+    fn tell(&self, what: &str) {
+        std::fs::write(self.home.path().join(what), "").unwrap();
+    }
+
     /// Each connection that was tried: its path and its token.
     fn requests(&self) -> Vec<String> {
         let text = std::fs::read_to_string(self.home.path().join("requests")).unwrap_or_default();
@@ -247,4 +252,72 @@ async fn the_log_has_the_messages_but_no_token() {
     let text = std::fs::read_to_string(log).unwrap();
     assert!(text.contains(">> {") && text.contains("<< {") && text.contains("session/prompt"), "{text}");
     assert!(!text.contains("good-token"));
+}
+
+/// Do what the interface does after each event, until the answer to this prompt is there.
+async fn answered(b: &mut Bench, text: &str) {
+    let end = format!("You said **{text}**.");
+    let is_there = |c: &Client| c.is_ready() && texts(session(c)).last() == Some(&end);
+    let all = async {
+        while !is_there(&b.client) {
+            b.step().await;
+            for request in b.client.resend_safely() {
+                b.send(Some(request)).await;
+            }
+        }
+    };
+    assert!(tokio::time::timeout(Duration::from_secs(20), all).await.is_ok(), "{:#?}", b.client);
+}
+
+#[tokio::test]
+async fn a_new_session_that_is_lost_before_its_first_prompt_is_replaced() {
+    let server = Server::start(&["--keeps-prompts"]);
+    // The user chose it from the list, so that the start was something else.
+    let mut b = server.open(Start::Choose);
+    b.until("the list", |c| c.sessions().is_some()).await;
+    let request = b.client.open_session(None);
+    b.send(request).await;
+    b.ready().await;
+    // The prompt is on its way when the connection ends.
+    server.tell("drop");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    b.prompt("early").await;
+    b.until("the refusal", |c| matches!(c.outbox(), [o] if matches!(o.delivery, Delivery::Refused(_)))).await;
+    b.until("another session", Client::is_ready).await;
+    assert_eq!(b.client.outbox()[0].text, "early", "it is still the user's");
+    let id = b.client.outbox()[0].submission.clone();
+    let request = b.client.resend(&id);
+    b.send(request).await;
+    answered(&mut b, "early").await;
+    assert_eq!(server.runs("early"), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_says_nothing_can_be_left() {
+    let server = Server::start(&["--keeps-prompts"]);
+    let mut b = server.open(Start::New);
+    b.ready().await;
+    b.turn("hello").await;
+    server.tell("asleep");
+    server.tell("drop");
+    b.until("the loss", |c| matches!(c.link(), Link::Reconnecting { .. })).await;
+    let before = server.requests().len();
+    while server.requests().len() == before {
+        let _ = tokio::time::timeout(Duration::from_millis(50), b.step()).await;
+    }
+    std::fs::remove_file(server.home.path().join("asleep")).unwrap();
+    let request = b.client.reconnect();
+    b.send(request).await;
+    b.until("the session", Client::is_ready).await;
+    assert_eq!(texts(session(&b.client)).len(), 3);
+}
+
+#[tokio::test]
+async fn a_login_of_the_agent_is_not_the_token() {
+    let server = Server::start(&["--token", "--locked"]);
+    let tokens = Tokens::with("good-token", None);
+    let mut b = Bench::of(server.agent(&tokens, Start::New));
+    b.until("the failure", |c| !failure(c).is_empty()).await;
+    assert!(failure(&b.client).contains("offers no way") && b.client.question().is_none());
+    assert_eq!(tokens.stored(), Some(secret("good-token")));
 }

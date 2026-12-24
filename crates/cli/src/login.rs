@@ -3,6 +3,7 @@
 use std::io::{self, IsTerminal, Read};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use acp_cli_acp::{Credentials, Token};
@@ -19,7 +20,7 @@ struct Login {
     name: String,
     source: Option<String>,
     /// Do not use the token that is stored.
-    fresh: bool,
+    fresh: AtomicBool,
 }
 
 /// The token that is stored or that the configuration says how to get.
@@ -42,12 +43,12 @@ fn login(store: &Store, name: &str, address: &str, fresh: bool) -> io::Result<Lo
         servers::Token::Variable { name, .. } => Some(format!("${name}")),
         servers::Token::Command(_) => Some("its `token_command`".into()),
     };
-    Ok(Login { store: store.clone(), name: name.to_owned(), source, fresh })
+    Ok(Login { store: store.clone(), name: name.to_owned(), source, fresh: AtomicBool::new(fresh) })
 }
 
 impl Credentials for Login {
     fn token(&self, origin: &str) -> Token {
-        if self.fresh {
+        if self.fresh.load(Ordering::Relaxed) {
             return Box::pin(async { Ok(None) });
         }
         // The files may have changed since the last connection.
@@ -65,7 +66,9 @@ impl Credentials for Login {
     }
 
     fn keep(&self, origin: &str, token: &Secret) -> io::Result<()> {
-        self.store.log_in(&self.name, origin, token)
+        self.store.log_in(&self.name, origin, token)?;
+        self.fresh.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn source(&self) -> Option<String> {

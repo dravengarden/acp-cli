@@ -62,14 +62,16 @@ async fn stopping_answers_what_the_agent_waits_for() {
     b.ready().await;
     b.prompt("run").await;
     b.until("a question", |c| c.question().is_some()).await;
-    b.send(b.client.cancel()).await;
+    let request = b.client.cancel();
+    b.send(request).await;
     b.until("the end", |c| stopped(c).is_some()).await;
     assert!(b.client.question().is_none());
     assert!(texts(session(&b.client)).iter().any(|t| t.contains("cancelled")));
 
     b.prompt("wait").await;
     b.until("work", |c| session(c).activity == Activity::Running).await;
-    b.send(b.client.cancel()).await;
+    let request = b.client.cancel();
+    b.send(request).await;
     b.until("the end", |c| stopped(c) == Some(&Stop::Cancelled)).await;
 }
 

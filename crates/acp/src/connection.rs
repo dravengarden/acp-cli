@@ -88,9 +88,10 @@ enum End {
 }
 
 /// What one connection leaves for the next.
-#[derive(Default)]
 struct Course {
     generation: u64,
+    /// What the next connection has to do, unless there is a session to return to.
+    start: Start,
     /// The session to return to.
     open: Option<SessionEntry>,
     /// A token that the user has typed. It is stored once the server took it.
@@ -99,6 +100,14 @@ struct Course {
     ready: bool,
     /// Attempts since the last connection that lasted.
     attempts: u32,
+}
+
+impl Course {
+    /// The next connection returns to the session. Then a prompt that came too late keeps its place in it, and the client
+    /// repeats it or asks the user.
+    fn returns(&self) -> bool {
+        matches!(self.start, Start::Resume(_))
+    }
 }
 
 /// Everything the driver reacts to, in the order in which the agent sent it.
@@ -123,16 +132,16 @@ type Events = mpsc::Sender<Incoming>;
 
 impl Agent {
     async fn run(self, mut port: Port) {
-        let mut start = self.start.clone();
-        let mut course = Course::default();
+        let start = self.start.clone();
+        let mut course = Course { generation: 0, start, open: None, typed: None, ready: false, attempts: 0 };
         let mut connected = false;
         loop {
             course.generation += 1;
             course.ready = false;
             let since = Instant::now();
-            let end = self.connection(&mut port, start.clone(), &mut course).await;
+            let end = self.connection(&mut port, &mut course).await;
             if let Some(entry) = course.open.take() {
-                start = Start::Resume(entry);
+                course.start = Start::Resume(entry);
             }
             if course.ready {
                 connected = true;
@@ -149,8 +158,8 @@ impl Agent {
                     course.attempts += 1;
                     pause(&mut port, &course).await
                 }
-                End::Lost(reason) => stop(&mut port, course.generation, Link::Failed { reason }).await,
-                End::Failed(link) => stop(&mut port, course.generation, link).await,
+                End::Lost(reason) => stop(&mut port, &course, Link::Failed { reason }).await,
+                End::Failed(link) => stop(&mut port, &course, link).await,
                 End::NeedsToken(failure) => match self.ask_token(&mut port, course.generation, failure).await {
                     Asking::Typed(token) => {
                         course.typed = Some(token);
@@ -163,7 +172,7 @@ impl Agent {
             match next {
                 None => return,
                 Some(Next::Same) => {}
-                Some(Next::Other(other)) => start = other,
+                Some(Next::Other(other)) => course.start = other,
             }
         }
     }
@@ -196,7 +205,7 @@ impl Agent {
         }
     }
 
-    async fn connection(&self, port: &mut Port, start: Start, course: &mut Course) -> End {
+    async fn connection(&self, port: &mut Port, course: &mut Course) -> End {
         let link = match course.attempts {
             0 => Link::Connecting,
             attempt => Link::Reconnecting { attempt },
@@ -218,7 +227,7 @@ impl Agent {
                 if let Some(log) = log {
                     agent = agent.with_debug(log);
                 }
-                match self.talk(agent, port, start, course).await {
+                match self.talk(agent, port, course).await {
                     (Some(end), _) => end,
                     // The agent ended without being asked to.
                     (None, None) => failed(&format!("{program} ended")),
@@ -226,13 +235,14 @@ impl Agent {
                 }
             }
             Place::Remote(remote) => {
+                let (generation, returns) = (course.generation, course.returns());
                 let opening = remote.open(&mut course.typed, log);
                 let opened = tokio::select! {
                     opened = opening => opened,
                     // The user does not have to wait for it.
-                    next = decision(port) => return match next {
+                    next = decision(port, generation, returns) => return match next {
                         None => End::Closed,
-                        Some(Next::Same) => End::Again(start),
+                        Some(Next::Same) => End::Again(course.start.clone()),
                         Some(Next::Other(other)) => End::Again(other),
                     },
                 };
@@ -243,7 +253,7 @@ impl Agent {
                     Err(Refusal::Now(reason)) => return End::Lost(reason),
                 };
                 let why = remote.why.clone();
-                match self.talk(remote.transport, port, start, course).await {
+                match self.talk(remote.transport, port, course).await {
                     (Some(end), _) => end,
                     (None, reason) => {
                         let why = why.get().cloned().or(reason);
@@ -259,7 +269,6 @@ impl Agent {
         &self,
         transport: impl ConnectTo<Client> + 'static,
         port: &mut Port,
-        start: Start,
         course: &mut Course,
     ) -> (Option<End>, Option<String>) {
         let (events, incoming) = mpsc::channel(QUEUE);
@@ -314,7 +323,6 @@ impl Agent {
                     generation: course.generation,
                     events: driver,
                     mapper: Mapper::default(),
-                    start,
                     course,
                     root: None,
                     phase: Phase::Preparing,
@@ -322,6 +330,7 @@ impl Agent {
                     asked: HashMap::new(),
                     count: 0,
                     skipped: false,
+                    asks_person: false,
                     replayed: false,
                 };
                 end = driver.drive(incoming).await;
@@ -345,18 +354,22 @@ enum Asking {
 }
 
 /// Wait for the user after a failure. `None` if there is no user any more.
-async fn stop(port: &mut Port, generation: u64, link: Link) -> Option<Next> {
+async fn stop(port: &mut Port, course: &Course, link: Link) -> Option<Next> {
     let event = Event::Link { link };
-    port.events.send(Envelope { generation, session: None, event }).await.ok()?;
-    decision(port).await
+    port.events.send(Envelope { generation: course.generation, session: None, event }).await.ok()?;
+    decision(port, course.generation, course.returns()).await
 }
 
 /// What the user wants while there is no connection. There is nothing that could do anything else.
-async fn decision(port: &mut Port) -> Option<Next> {
+async fn decision(port: &mut Port, generation: u64, returns: bool) -> Option<Next> {
     loop {
-        match port.requests.recv().await?.action {
+        let request = port.requests.recv().await?;
+        match request.action {
             Action::Reconnect => return Some(Next::Same),
             Action::Open { session } => return Some(Next::Other(session.map_or(Start::New, Start::Resume))),
+            Action::Prompt { submission, .. } if !returns => {
+                refuse(port, generation, request.session, submission).await.ok()?;
+            }
             _ => {}
         }
     }
@@ -369,7 +382,7 @@ async fn pause(port: &mut Port, course: &Course) -> Option<Next> {
     port.events.send(Envelope { generation: course.generation, session: None, event }).await.ok()?;
     let longest = FIRST_PAUSE.saturating_mul(1 << course.attempts.saturating_sub(1).min(10)).min(LAST_PAUSE);
     let time = longest.mul_f64(0.5 + fastrand::f64() / 2.0);
-    tokio::time::timeout(time, decision(port)).await.unwrap_or(Some(Next::Same))
+    tokio::time::timeout(time, decision(port, course.generation, course.returns())).await.unwrap_or(Some(Next::Same))
 }
 
 /// What the connection is about to do.
@@ -396,7 +409,6 @@ struct Driver<'a> {
     generation: u64,
     events: Events,
     mapper: Mapper,
-    start: Start,
     course: &'a mut Course,
     root: Option<SessionId>,
     phase: Phase,
@@ -405,6 +417,8 @@ struct Driver<'a> {
     count: u64,
     /// The user wants to go on without a login.
     skipped: bool,
+    /// A login is under way, which takes as long as it takes.
+    asks_person: bool,
     /// The agent said that the history is complete.
     replayed: bool,
 }
@@ -430,6 +444,9 @@ impl Driver<'_> {
                 },
                 // The queue never ends before the connection, because the driver has a sender itself.
                 Some(message) = incoming.recv() => self.incoming(message).await,
+                () = tokio::time::sleep(SILENCE), if self.waits_for_server() => {
+                    return Some(End::Lost("The server does not answer".into()));
+                }
                 () = &mut closed => {
                     // What it said last may explain why it ended.
                     while let Ok(message) = incoming.try_recv() {
@@ -444,6 +461,13 @@ impl Driver<'_> {
                 return Some(end);
             }
         }
+    }
+
+    /// A program may have to be downloaded first, and its silence can be seen by the user. A server is given up.
+    fn waits_for_server(&self) -> bool {
+        matches!(self.config.place, Place::Remote(_))
+            && matches!(self.phase, Phase::Preparing | Phase::Opening)
+            && !self.asks_person
     }
 
     // Sending.
@@ -546,7 +570,8 @@ impl Driver<'_> {
     /// Do what the user started this for.
     async fn begin(&mut self) -> Step {
         self.phase = Phase::Opening;
-        match self.start.clone() {
+        self.asks_person = false;
+        match self.course.start.clone() {
             Start::New => {
                 let request = schema::NewSessionRequest::new(self.config.cwd.clone());
                 self.call(request, Incoming::Created)
@@ -680,7 +705,7 @@ impl Driver<'_> {
             Err(e) if e.code == schema::ErrorCode::AuthRequired => return self.ask_login(None, false).await,
             Err(e) => return Err(failed(&format!("The sessions could not be listed: {}", explain(&e)))),
         };
-        if let (Phase::Opening, Start::Find(wanted)) = (self.phase, &self.start) {
+        if let (Phase::Opening, Start::Find(wanted)) = (self.phase, &self.course.start) {
             // It may be too old for the list. Then this directory is the best guess.
             let entry = sessions.iter().find(|s| s.id == *wanted).cloned().unwrap_or_else(|| SessionEntry {
                 id: wanted.clone(),
@@ -717,9 +742,6 @@ impl Driver<'_> {
 
     async fn ask_login(&mut self, failure: Option<&str>, skip: bool) -> Step {
         if self.methods.is_empty() {
-            if matches!(self.config.place, Place::Remote(_)) {
-                return Err(End::NeedsToken(failure.map(str::to_owned)));
-            }
             return Err(failed(
                 "The agent needs a login, but offers no way to do that here. Log in with its own program",
             ));
@@ -727,6 +749,7 @@ impl Driver<'_> {
         if self.phase != Phase::Open {
             self.link(Link::NeedsLogin).await?;
         }
+        self.asks_person = true;
         let id = self.question_id();
         let question = question::login(id.clone(), &self.config.name, &self.methods, failure, skip);
         self.asked.insert(id, (None, Asked::Login));
@@ -906,7 +929,12 @@ impl Driver<'_> {
     async fn request(&mut self, request: Request) -> Step {
         // The user was looking at something else then.
         if request.generation != self.generation {
-            return Ok(());
+            return match request.action {
+                Action::Prompt { submission, .. } if !self.course.returns() => {
+                    refuse(self.port, self.generation, request.session, submission).await
+                }
+                _ => Ok(()),
+            };
         }
         let root = self.root.clone().filter(|_| self.phase == Phase::Open);
         match (request.action, root) {
@@ -949,21 +977,34 @@ impl Driver<'_> {
                 let start = session.map_or(Start::New, Start::Resume);
                 if self.phase == Phase::Choosing {
                     self.link(Link::Connecting).await?;
-                    self.start = start;
+                    self.course.start = start;
                     return self.begin().await;
                 }
                 // Another connection, because closing a session would cancel work that others may watch.
                 self.course.open = None;
                 Err(End::Again(start))
             }
-            (Action::Login, _) => self.ask_login(None, false).await,
+            (Action::Login, _) => match &self.config.place {
+                // It has no way of its own, so the user means the token of the server.
+                Place::Remote(remote) if self.methods.is_empty() => match remote.credentials.source() {
+                    None => Err(End::NeedsToken(None)),
+                    Some(_) => Ok(()),
+                },
+                _ => self.ask_login(None, false).await,
+            },
             // The agent has to read the new login, which it may do only when it starts.
             (Action::Ran { succeeded: true }, _) => Err(End::Again(match self.course.open.take() {
                 Some(entry) => Start::Resume(entry),
-                None => self.start.clone(),
+                None => self.course.start.clone(),
             })),
             (Action::Ran { succeeded: false }, _) => self.ask_login(Some("The login did not succeed"), false).await,
-            (Action::Reconnect | Action::Prompt { .. } | Action::Cancel | Action::Set { .. }, _) => Ok(()),
+            (Action::Reconnect, _) if matches!(self.phase, Phase::Preparing | Phase::Opening) => {
+                Err(End::Again(self.course.start.clone()))
+            }
+            (Action::Prompt { submission, .. }, None) => {
+                refuse(self.port, self.generation, request.session, submission).await
+            }
+            (Action::Reconnect | Action::Cancel | Action::Set { .. }, _) => Ok(()),
         }
     }
 
@@ -989,6 +1030,14 @@ impl Driver<'_> {
 /// How long to wait before the first repeated attempt, and at most.
 const FIRST_PAUSE: Duration = Duration::from_millis(500);
 const LAST_PAUSE: Duration = Duration::from_secs(30);
+/// How long a server may say nothing while a session is being opened.
+const SILENCE: Duration = Duration::from_secs(45);
+
+/// This prompt was never sent.
+async fn refuse(port: &Port, generation: u64, session: Option<SessionId>, submission: SubmissionId) -> Step {
+    let event = Event::PromptRefused { submission, reason: "the connection was lost before".into() };
+    port.events.send(Envelope { generation, session, event }).await.map_err(|_| End::Closed)
+}
 
 fn failed(reason: &str) -> End {
     End::Failed(Link::Failed { reason: reason.to_owned() })

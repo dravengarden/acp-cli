@@ -53,6 +53,14 @@ fn greet(request: &Request, response: Response, locked: bool) -> Result<Response
     }
 }
 
+/// Until a test takes the network away.
+async fn until_dropped() {
+    while !Path::new("drop").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file("drop");
+}
+
 /// Whether this is the first time.
 fn first(what: &str) -> bool {
     std::fs::File::options().create_new(true).write(true).open(what).is_ok()
@@ -80,6 +88,10 @@ async fn serve(stream: TcpStream, options: Vec<String>) {
                 if text.contains("lose before") && first("lost-before") {
                     return;
                 }
+                // The connection is fine, but nobody works behind it.
+                if Path::new("asleep").exists() {
+                    continue;
+                }
                 if text.contains("be silent") && first("silenced") {
                     // Not even a ping is answered, and the connection stays.
                     std::future::pending::<()>().await;
@@ -89,6 +101,7 @@ async fn serve(stream: TcpStream, options: Vec<String>) {
                     break;
                 }
             }
+            () = until_dropped() => break,
             line = output.next_line() => {
                 let Ok(Some(line)) = line else { break };
                 if socket.send(Message::text(line)).await.is_err() {

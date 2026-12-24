@@ -127,3 +127,47 @@ fn a_file_that_is_broken_is_left_alone() {
     }
     assert!(fs::read_to_string(&file).unwrap().contains("half-a-tok"));
 }
+
+#[test]
+fn a_token_that_an_interrupted_change_left_is_not_used() {
+    let (home, store) = store();
+    let leave = |name: &str| {
+        let text = format!("{{\"{name}\": {{\"origin\": \"{ORIGIN}\", \"token\": \"left\"}}}}");
+        fs::create_dir_all(home.path().join("state")).unwrap();
+        fs::write(home.path().join("state/credentials.json"), text).unwrap();
+    };
+    leave("a");
+    store.save(None, &server("a", "wss://example.com/acp")).unwrap();
+    assert_eq!(store.token("a", ORIGIN).unwrap(), Token::Saved(None));
+
+    leave("b");
+    store.save(Some("a"), &server("b", "wss://example.com/acp")).unwrap();
+    assert_eq!(store.token("b", ORIGIN).unwrap(), Token::Saved(None));
+
+    // A program has none, so that a token under its name is not its own.
+    store.save(None, &Server { name: "c".into(), target: Target::Command(vec!["c".into()]) }).unwrap();
+    leave("c");
+    store.save(Some("c"), &server("c", "wss://example.com/acp")).unwrap();
+    assert_eq!(store.token("c", ORIGIN).unwrap(), Token::Saved(None));
+
+    // A name that is taken keeps its token.
+    store.log_in("b", ORIGIN, &secret("mine")).unwrap();
+    assert!(store.save(Some("c"), &server("b", "wss://example.com/acp")).is_err());
+    assert_eq!(store.token("b", ORIGIN).unwrap(), Token::Saved(Some(secret("mine"))));
+}
+
+#[test]
+fn a_login_during_a_rename_is_the_one_that_stays() {
+    let (_home, store) = store();
+    let (a, b) = (server("a", "wss://example.com/acp"), server("b", "wss://example.com/acp"));
+    for _ in 0..50 {
+        store.save(None, &a).unwrap();
+        store.log_in("a", ORIGIN, &secret("old")).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| store.save(Some("a"), &b).unwrap());
+            while store.log_in("b", ORIGIN, &secret("new")).is_err() {}
+        });
+        assert_eq!(store.token("b", ORIGIN).unwrap(), Token::Saved(Some(secret("new"))));
+        store.remove("b").unwrap();
+    }
+}

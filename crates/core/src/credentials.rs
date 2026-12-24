@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
@@ -80,6 +81,8 @@ struct Entry {
     token: Option<Secret>,
 }
 
+type Entries = BTreeMap<String, Entry>;
+
 /// Where the tokens are.
 #[derive(Debug, Clone)]
 pub(crate) struct Vault {
@@ -101,53 +104,17 @@ impl Vault {
         }
     }
 
-    /// `allowed` is asked while nobody else can change a token.
-    pub fn put(
-        &self,
-        server: &str,
-        origin: &str,
-        token: &Secret,
-        allowed: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.change(|all| {
-            allowed()?;
-            let kept = keychain::put(&account(server, origin), token)?;
-            let token = (!kept).then(|| token.clone());
-            all.insert(server.to_owned(), Entry { origin: origin.to_owned(), token });
-            Ok(true)
-        })
-        .map(drop)
+    /// Nobody else changes a token until the result is dropped. Whoever also locks the configuration does this first.
+    pub fn lock(self) -> io::Result<OpenVault> {
+        let lock = lock(&self.directory, LOCK)?;
+        Ok(OpenVault { vault: self, _lock: lock })
     }
 
-    /// Whether there was one.
-    pub fn remove(&self, server: &str) -> io::Result<bool> {
-        self.change(|all| match all.remove(server) {
-            Some(Entry { token: None, origin }) => keychain::remove(&account(server, &origin)).map(|()| true),
-            entry => Ok(entry.is_some()),
-        })
-    }
-
-    pub fn rename(&self, old: &str, new: &str) -> io::Result<()> {
-        self.change(|all| {
-            let Some(entry) = all.remove(old) else { return Ok(false) };
-            let (from, to) = (account(old, &entry.origin), account(new, &entry.origin));
-            if entry.token.is_none()
-                && let Some(token) = keychain::get(&from)?
-            {
-                keychain::put(&to, &token)?;
-                keychain::remove(&from)?;
-            }
-            all.insert(new.to_owned(), entry);
-            Ok(true)
-        })
-        .map(drop)
-    }
-
-    fn read(&self) -> io::Result<BTreeMap<String, Entry>> {
+    fn read(&self) -> io::Result<Entries> {
         let path = self.directory.join(FILE);
         let text = read(&path)?;
         if text.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(Entries::new());
         }
         // The error of the parser could repeat a part of the file.
         serde_json::from_str(&text).map_err(|_| {
@@ -155,16 +122,58 @@ impl Vault {
         })
     }
 
-    /// `change` returns whether there is something to write.
-    fn change(&self, change: impl FnOnce(&mut BTreeMap<String, Entry>) -> io::Result<bool>) -> io::Result<bool> {
-        let _lock = lock(&self.directory, LOCK)?;
-        let mut all = self.read()?;
-        let changed = change(&mut all)?;
-        if changed {
-            replace(&self.directory.join(FILE), &serde_json::to_string_pretty(&all)?, true)?;
-        }
-        Ok(changed)
+    fn write(&self, all: &Entries) -> io::Result<()> {
+        replace(&self.directory.join(FILE), &serde_json::to_string_pretty(all)?, true)
     }
+}
+
+pub(crate) struct OpenVault {
+    vault: Vault,
+    _lock: File,
+}
+
+impl OpenVault {
+    pub fn put(&self, server: &str, origin: &str, token: &Secret) -> io::Result<()> {
+        let mut all = self.vault.read()?;
+        let kept = keychain::put(&account(server, origin), token)?;
+        let token = (!kept).then(|| token.clone());
+        let old = all.insert(server.to_owned(), Entry { origin: origin.to_owned(), token });
+        self.vault.write(&all)?;
+        old.filter(|e| e.origin != origin).map_or(Ok(()), |e| forget(server, &e))
+    }
+
+    /// Whether there was one.
+    pub fn remove(&self, server: &str) -> io::Result<bool> {
+        let mut all = self.vault.read()?;
+        let Some(entry) = all.remove(server) else { return Ok(false) };
+        // If this fails, the entry stays, and with it the way to try again.
+        forget(server, &entry)?;
+        self.vault.write(&all)?;
+        Ok(true)
+    }
+
+    /// Give `new` the token that `old` has, and otherwise none, whatever an interrupted change left there. `old` keeps it.
+    pub fn copy(&self, old: Option<&str>, new: &str) -> io::Result<()> {
+        if old == Some(new) {
+            return Ok(());
+        }
+        self.remove(new)?;
+        let mut all = self.vault.read()?;
+        let Some((old, entry)) = old.and_then(|o| all.get(o).map(|e| (o, e))) else { return Ok(()) };
+        let entry = Entry { origin: entry.origin.clone(), token: entry.token.clone() };
+        if entry.token.is_none()
+            && let Some(token) = keychain::get(&account(old, &entry.origin))?
+        {
+            keychain::put(&account(new, &entry.origin), &token)?;
+        }
+        all.insert(new.to_owned(), entry);
+        self.vault.write(&all)
+    }
+}
+
+/// Remove what the keychain has of an entry.
+fn forget(server: &str, entry: &Entry) -> io::Result<()> {
+    if entry.token.is_none() { keychain::remove(&account(server, &entry.origin)) } else { Ok(()) }
 }
 
 /// The name in the keychain. It has the origin, so that a token never meets another one, whatever fails in between.
