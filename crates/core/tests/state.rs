@@ -3,7 +3,7 @@
 use acp_cli_core::event::{Action, Envelope, Event, ToolPatch};
 use acp_cli_core::model::{
     Activity, Answer, Capabilities, Choice, ChoiceKind, Item, Link, Question, Role, SessionId, Stop, SubmissionId,
-    ToolStatus,
+    ToolContent, ToolStatus,
 };
 use acp_cli_core::record;
 use acp_cli_core::state::{Client, Delivery, Session, Signal};
@@ -23,7 +23,14 @@ fn say(id: &str, role: Role, text: &str) -> Event {
 fn ask(id: &str) -> Event {
     let choice = Choice { id: "yes".into(), label: "Yes".into(), kind: ChoiceKind::Allow };
     Event::Asked {
-        question: Question { id: id.into(), title: "Run?".into(), detail: Some("ls".into()), choices: vec![choice] },
+        question: Question {
+            id: id.into(),
+            title: "Run?".into(),
+            detail: Some("ls".into()),
+            choices: vec![choice],
+            fields: Vec::new(),
+            link: None,
+        },
     }
 }
 fn running() -> Event {
@@ -79,7 +86,10 @@ fn a_lost_answer_is_never_repeated_silently() {
 #[test]
 fn a_server_that_remembers_submissions_gets_them_again() {
     let mut c = ready();
-    let hello = Event::Hello { server: "x".into(), capabilities: Capabilities { keeps_submissions: true } };
+    let hello = Event::Hello {
+        server: "x".into(),
+        capabilities: Capabilities { keeps_submissions: true, ..Capabilities::default() },
+    };
     c.apply(Envelope { generation: 1, session: None, event: hello });
     c.prompt("a").unwrap();
     c.apply(link(2, Link::Ready));
@@ -141,9 +151,9 @@ fn children_do_not_mix_with_the_session() {
     assert_eq!(texts(&c.children()[0]), ["from the child"]);
     assert_eq!(c.apply(on(1, "child", ask("q"))), Some(Signal::Asked));
     let (asking, _) = c.question().unwrap();
-    assert_eq!(asking.id, "child".into());
+    assert_eq!(asking.unwrap().id, "child".into());
     let request = c.answer(&"q".into(), Answer::Choice("yes".into())).unwrap();
-    assert_eq!(request.session, "child".into(), "the answer goes to the session that asked");
+    assert_eq!(request.session, Some("child".into()), "the answer goes to the session that asked");
     c.apply(on(1, "child", running()));
     assert_eq!(c.apply(on(1, "child", idle())), None, "the user waits for the session, not for its child");
 }
@@ -183,4 +193,60 @@ fn server_text_cannot_control_the_terminal() {
     let Item::Tool(call) = s.transcript.get(1).unwrap().into_owned() else { panic!() };
     assert_eq!(call.title, "ok line");
     assert_eq!(s.title.as_deref(), Some("ok"));
+}
+
+#[test]
+fn the_output_of_a_command_survives_new_content() {
+    let mut c = ready();
+    let output = |text: &str, whole, end: Option<&str>| Event::ToolOutput {
+        id: "t".into(),
+        terminal: Some("1".into()),
+        text: text.into(),
+        whole,
+        end: end.map(String::from),
+    };
+    let content =
+        |parts| Event::Tool { id: "t".into(), patch: ToolPatch { content: Some(parts), ..ToolPatch::default() } };
+    let empty = || ToolContent::Output { terminal: Some("1".into()), text: String::new(), end: None };
+    c.apply(on(1, "s", content(vec![empty()])));
+    c.apply(on(1, "s", output("a", false, None)));
+    c.apply(on(1, "s", output("b", false, Some("exit code 1"))));
+    c.apply(on(1, "s", content(vec![ToolContent::Text { text: "note".into() }, empty()])));
+    let shown = |c: &Client| match c.session().unwrap().transcript.get(0).unwrap().into_owned() {
+        Item::Tool(call) => call.content,
+        other => panic!("{other:?}"),
+    };
+    let wanted = |text: &str| ToolContent::Output {
+        terminal: Some("1".into()),
+        text: text.into(),
+        end: Some("exit code 1".into()),
+    };
+    assert_eq!(shown(&c), [ToolContent::Text { text: "note".into() }, wanted("ab")]);
+    c.apply(on(1, "s", output("all", true, None)));
+    assert_eq!(shown(&c)[1], wanted("all"));
+}
+
+#[test]
+fn a_question_of_the_connection_can_be_answered_before_it_is_ready() {
+    let mut c = record::replay([link(1, Link::Connecting), link(1, Link::NeedsLogin)]);
+    let Event::Asked { question } = ask("login") else { unreachable!() };
+    c.apply(Envelope { generation: 1, session: None, event: Event::Asked { question } });
+    assert!(c.question().unwrap().0.is_none());
+    let request = c.answer(&"login".into(), Answer::Declined).unwrap();
+    assert_eq!(request.session, None);
+    assert!(c.question().is_none());
+}
+
+#[test]
+fn another_session_replaces_the_view_when_it_opens() {
+    let mut c = ready();
+    c.apply(on(1, "s", say("m", Role::Assistant, "old")));
+    let request = c.open_session(None).unwrap();
+    assert_eq!(request.action, Action::Open { session: None });
+    c.apply(link(2, Link::Connecting));
+    assert_eq!(texts(c.session().unwrap()), ["old"], "it can be read until the other one is there");
+    assert!(c.open_session(None).is_none(), "one is already being opened");
+    c.apply(on(2, "new", opened(None)));
+    c.apply(link(2, Link::Ready));
+    assert!(texts(c.session().unwrap()).is_empty() && c.is_ready());
 }

@@ -1,6 +1,5 @@
 //! How an entry of the transcript looks.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -243,13 +242,22 @@ fn tool(call: &ToolCall, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
                 markdown(text, look.width.saturating_sub(2), theme, rows);
                 rows[from..].iter_mut().for_each(|r| r.prefix(Span::raw("  ")));
             }
-            ToolContent::Text { text } | ToolContent::Output { text } if quiet && !look.open => {
+            ToolContent::Patch { text } => patch(text, look, theme, rows),
+            ToolContent::Text { text } | ToolContent::Output { text, .. } if quiet && !look.open => {
                 let count = text.lines().count();
                 if count > 0 {
                     rows.push(note(&format!("{count} {}", if count == 1 { "line" } else { "lines" }), theme));
                 }
             }
-            ToolContent::Text { text } | ToolContent::Output { text } => output(text, look, theme, rows),
+            ToolContent::Text { text } if text.contains("```") => {
+                let fences = |l: &&str| !l.trim_start().starts_with("```");
+                output(&text.lines().filter(fences).collect::<Vec<_>>().join("\n"), look, theme, rows);
+            }
+            ToolContent::Text { text } => output(text, look, theme, rows),
+            ToolContent::Output { text, end, .. } => {
+                output(text, look, theme, rows);
+                rows.extend(end.as_ref().map(|end| note(end, theme)));
+            }
         }
     }
 }
@@ -272,7 +280,7 @@ fn output(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     let shown = last.iter().map(|l| l.len() + 1).sum::<usize>();
     let hidden = if shown > text.len() { 0 } else { 1 + text[..text.len() - shown].matches('\n').count() };
     if hidden > 0 {
-        rows.push(note(&format!("… {hidden} more lines"), theme));
+        rows.push(note(&format!("… {hidden} more {}", if hidden == 1 { "line" } else { "lines" }), theme));
     }
     let width = look.width.saturating_sub(4);
     for line in last {
@@ -291,53 +299,111 @@ fn output(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
 fn diff(path: &str, old: &str, new: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
     let diff = TextDiff::configure().timeout(Duration::from_millis(100)).diff_lines(old, new);
     let groups = diff.grouped_ops(3);
-    let (mut added, mut removed) = (0, 0);
-    for change in groups.iter().flatten().flat_map(|op| diff.iter_changes(op)) {
-        match change.tag() {
-            ChangeTag::Insert => added += 1,
-            ChangeTag::Delete => removed += 1,
-            ChangeTag::Equal => {}
-        }
-    }
-    rows.push(Row::new(Line::from(vec![
-        Span::raw("    "),
-        Span::styled(path.to_owned(), theme.dim),
-        Span::styled(format!(" +{added}"), theme.good),
-        Span::styled(format!(" -{removed}"), theme.bad),
-    ])));
+    let count = |tag| groups.iter().flatten().flat_map(|op| diff.iter_changes(op)).filter(|c| c.tag() == tag).count();
+    let digits = digits(old.lines().count().max(new.lines().count()));
+    rows.push(summary(path, count(ChangeTag::Insert), count(ChangeTag::Delete), theme));
     let (old_colors, new_colors) = (highlight(path, old, theme), highlight(path, new, theme));
-    let digits = old.lines().count().max(new.lines().count()).max(1).ilog10() as usize + 1;
-    let limit = if look.open { OPEN } else { DIFF };
-    let first = rows.len();
-    'all: for (n, group) in groups.iter().enumerate() {
+    let limit = rows.len() + if look.open { OPEN } else { DIFF };
+    for (n, group) in groups.iter().enumerate() {
         if n > 0 {
             rows.push(note("⋮", theme));
         }
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
-            if rows.len() - first >= limit {
-                rows.push(note("… more changes", theme));
-                break 'all;
+            if rows.len() >= limit {
+                return rows.push(note("… more changes", theme));
             }
-            let (sign, fill, style, at, colors) = match change.tag() {
-                ChangeTag::Insert => ('+', theme.added, theme.good, change.new_index(), &new_colors),
-                ChangeTag::Delete => ('-', theme.removed, theme.bad, change.old_index(), &old_colors),
-                ChangeTag::Equal => (' ', Style::new(), theme.dim, change.new_index(), &new_colors),
+            let (sign, at, colors) = match change.tag() {
+                ChangeTag::Insert => ('+', change.new_index(), &new_colors),
+                ChangeTag::Delete => ('-', change.old_index(), &old_colors),
+                ChangeTag::Equal => (' ', change.new_index(), &new_colors),
             };
             let at = at.unwrap_or_default();
             let line = colors
                 .get(at)
                 .cloned()
                 .unwrap_or_else(|| Line::from(change.value().trim_end_matches(['\r', '\n']).to_owned()));
-            let mut mark = String::from("    ");
-            let _ = write!(mark, "{:>digits$} {sign} ", at + 1);
-            let blank = " ".repeat(mark.len());
-            let from = rows.len();
-            wrap(&line, &[], look.width.saturating_sub(mark.len()), rows);
-            for (n, row) in rows[from..].iter_mut().enumerate() {
-                row.prefix(Span::styled(if n == 0 { mark.clone() } else { blank.clone() }, style));
-                row.fill = fill;
+            changed(sign, at + 1, digits, &line, look.width, theme, rows);
+        }
+    }
+}
+
+fn patch(text: &str, look: Look, theme: &Theme, rows: &mut Vec<Row>) {
+    let files = crate::patch::read(text);
+    if files.is_empty() {
+        return output(text, look, theme, rows);
+    }
+    let limit = rows.len() + if look.open { OPEN } else { DIFF };
+    for file in files {
+        let count = |sign| file.hunks.iter().flat_map(|h| &h.lines).filter(|(s, _)| *s == sign).count();
+        let path = file.new.or(file.old).unwrap_or_default();
+        let name = match (file.old, file.new) {
+            (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+            _ => path.to_owned(),
+        };
+        rows.push(summary(&name, count('+'), count('-'), theme));
+        let digits = digits(file.hunks.last().map_or(0, |h| h.old.max(h.new) + h.lines.len()));
+        for (n, hunk) in file.hunks.iter().enumerate() {
+            if n > 0 {
+                rows.push(note("⋮", theme));
+            }
+            // Only a part of the file is known, but that is mostly enough to color it.
+            let side = |without: char| {
+                let lines = hunk.lines.iter().filter(|(sign, _)| *sign != without);
+                highlight(path, &lines.fold(String::new(), |all, (_, line)| all + line + "\n"), theme)
+            };
+            let (old_colors, new_colors) = (side('+'), side('-'));
+            let (mut old, mut new) = (0, 0);
+            for (sign, line) in &hunk.lines {
+                if rows.len() >= limit {
+                    return rows.push(note("… more changes", theme));
+                }
+                let (colors, at, number) =
+                    if *sign == '-' { (&old_colors, old, hunk.old + old) } else { (&new_colors, new, hunk.new + new) };
+                let line = colors.get(at).cloned().unwrap_or_else(|| Line::raw((*line).to_owned()));
+                changed(*sign, number, digits, &line, look.width, theme, rows);
+                old += usize::from(*sign != '+');
+                new += usize::from(*sign != '-');
             }
         }
+    }
+}
+
+fn digits(number: usize) -> usize {
+    number.max(1).ilog10() as usize + 1
+}
+
+/// The line above the changes to a file.
+fn summary(path: &str, added: usize, removed: usize, theme: &Theme) -> Row {
+    Row::new(Line::from(vec![
+        Span::raw("    "),
+        Span::styled(path.to_owned(), theme.dim),
+        Span::styled(format!(" +{added}"), theme.good),
+        Span::styled(format!(" -{removed}"), theme.bad),
+    ]))
+}
+
+/// One line of a file with its number.
+fn changed(
+    sign: char,
+    number: usize,
+    digits: usize,
+    line: &Line<'static>,
+    width: usize,
+    theme: &Theme,
+    rows: &mut Vec<Row>,
+) {
+    let (fill, style) = match sign {
+        '+' => (theme.added, theme.good),
+        '-' => (theme.removed, theme.bad),
+        _ => (Style::new(), theme.dim),
+    };
+    let mark = format!("    {number:>digits$} {sign} ");
+    let blank = " ".repeat(mark.len());
+    let from = rows.len();
+    wrap(line, &[], width.saturating_sub(mark.len()), rows);
+    for (n, row) in rows[from..].iter_mut().enumerate() {
+        row.prefix(Span::styled(if n == 0 { mark.clone() } else { blank.clone() }, style));
+        row.fill = fill;
     }
 }
 

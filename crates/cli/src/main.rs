@@ -1,21 +1,43 @@
 //! `acp-cli`: a terminal client for the Agent Client Protocol.
 
+mod headless;
+
 use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 
+use acp_cli_acp::{Agent, Start};
 use acp_cli_core::backend::Backend;
 use acp_cli_core::demo::Demo;
-use acp_cli_tui::{Background, Settings, run};
-use clap::{Parser, Subcommand, ValueEnum};
+use acp_cli_core::model::SessionId;
+use acp_cli_core::servers::{Catalog, Server, Store, Target, now};
+use acp_cli_tui::{Background, Console, Settings};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Arguments {
+    #[command(flatten)]
+    open: Open,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct Open {
+    /// The saved server to connect to. The default one, or a list to choose from, if it is missing
+    server: Option<String>,
+    /// Open an earlier session, or choose one if no ID is given
+    #[arg(long, value_name = "SESSION")]
+    #[expect(clippy::option_option, reason = "clap: the option may stand alone")]
+    resume: Option<Option<String>>,
+    /// Write everything that is exchanged with the server to a file, which then contains the whole conversation
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
     /// Colors for a dark or a light background. The terminal is asked by default
     #[arg(long, global = true, value_enum)]
     theme: Option<Mode>,
-    #[command(subcommand)]
-    command: Command,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -26,6 +48,16 @@ enum Mode {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Change the saved servers
+    Servers {
+        #[command(subcommand)]
+        command: ServersCommand,
+    },
+    /// Look at the sessions of a server
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
     /// Try the interface with a scripted agent that touches nothing
     Demo {
         /// Entries of history to start with
@@ -37,21 +69,206 @@ enum Command {
     },
 }
 
-fn main() -> io::Result<()> {
-    let arguments = Arguments::parse();
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("acp-cli needs a terminal"));
+#[derive(Subcommand)]
+enum ServersCommand {
+    /// Show them, the last used one first
+    List,
+    /// Save one
+    Add {
+        name: String,
+        /// A program with its arguments, or an address
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        target: Vec<String>,
+    },
+    /// Connect to one and say what it offers
+    Test { name: String },
+    /// Forget one. Its sessions are not touched
+    Remove { name: String },
+    /// Connect to this one if no other is named
+    Default {
+        /// None if it is missing
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsCommand {
+    /// Show them, the newest first
+    List {
+        /// The saved server. The default one if it is missing
+        #[arg(short, long)]
+        server: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    match start(Arguments::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("acp-cli: {}", acp_cli_core::text::clean(&e.to_string()));
+            ExitCode::FAILURE
+        }
     }
-    let background = arguments.theme.map(|mode| match mode {
+}
+
+fn start(arguments: Arguments) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let Arguments { open, command } = arguments;
+    let result = match command {
+        None => runtime.block_on(interactive(open)),
+        Some(Command::Demo { history, pace }) => runtime.block_on(async {
+            let mut console = console(open.theme)?;
+            let demo = Demo { history, pace: Duration::from_millis(pace) };
+            let settings = Settings { files: std::env::current_dir().ok(), servers: false };
+            let result = console.run(demo.connect(), settings).await;
+            console.close().await;
+            result.map(drop)
+        }),
+        Some(Command::Servers { command }) => servers(command, &runtime),
+        Some(Command::Sessions { command: SessionsCommand::List { server } }) => {
+            let catalog = Store::of_user()?.load()?;
+            let name = server.or(catalog.default.clone()).ok_or_else(|| io::Error::other("name a server with -s"))?;
+            let agent = agent(find(&catalog, &name)?, Start::Choose, None)?;
+            runtime.block_on(headless::sessions(agent))
+        }
+    };
+    // A program that does not end must not keep us.
+    runtime.shutdown_background();
+    result
+}
+
+fn console(theme: Option<Mode>) -> io::Result<Console> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("this needs a terminal"));
+    }
+    Console::open(theme.map(|mode| match mode {
         Mode::Dark => Background::Dark,
         Mode::Light => Background::Light,
-    });
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async {
-        let settings = Settings { background, files: std::env::current_dir().ok() };
-        let connection = match arguments.command {
-            Command::Demo { history, pace } => Demo { history, pace: Duration::from_millis(pace) }.connect(),
+    }))
+}
+
+async fn interactive(open: Open) -> io::Result<()> {
+    let store = Store::of_user()?;
+    let catalog = store.load()?;
+    let mut next = match open.server.as_ref().or(catalog.default.as_ref()) {
+        Some(name) => Some(find(&catalog, name)?.clone()),
+        None => None,
+    };
+    let mut start = match open.resume {
+        None => Start::New,
+        Some(None) => Start::Choose,
+        Some(Some(id)) => Start::Find(SessionId(id)),
+    };
+    let mut message = None;
+    let mut console = console(open.theme)?;
+    let result = loop {
+        let server = match next.take() {
+            Some(server) => server,
+            None => match console.choose(&store, found(), message.take()).await {
+                Ok(Some(server)) => server,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            },
         };
-        run(connection, settings).await
+        let agent = match agent(&server, start.clone(), open.log.clone()) {
+            Ok(agent) => agent,
+            Err(e) => {
+                message = Some(e.to_string());
+                continue;
+            }
+        };
+        // A session belongs to the server it was asked for.
+        start = Start::New;
+        // These are hints for the list, not worth stopping for.
+        let _ = store.note(&server.name, |n| n.used = Some(now()));
+        let settings = Settings { files: Some(agent.cwd.clone()), servers: true };
+        match console.run(agent.connect(), settings).await {
+            Ok(outcome) => {
+                let _ =
+                    store.note(&server.name, |n| (n.account, n.needs_login) = (outcome.account, outcome.needs_login));
+                if !outcome.servers {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    console.close().await;
+    result
+}
+
+fn find<'a>(catalog: &'a Catalog, name: &str) -> io::Result<&'a Server> {
+    catalog.get(name).ok_or_else(|| {
+        let names: Vec<_> = catalog.servers.iter().map(|(s, _)| s.name.as_str()).collect();
+        let known =
+            if names.is_empty() { "nothing is saved yet".into() } else { format!("saved are {}", names.join(", ")) };
+        io::Error::other(format!("there is no server `{name}`; {known}"))
     })
+}
+
+fn agent(server: &Server, start: Start, log: Option<PathBuf>) -> io::Result<Agent> {
+    match &server.target {
+        Target::Command(command) => {
+            Ok(Agent { name: server.name.clone(), command: command.clone(), cwd: std::env::current_dir()?, start, log })
+        }
+        Target::Url(_) => {
+            Err(io::Error::other(format!("{} is a remote server, and those cannot be reached yet", server.name)))
+        }
+    }
+}
+
+/// Agents of this machine that speak the protocol. Only looked for, not started.
+fn found() -> Vec<Server> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let places: Vec<_> = std::env::split_paths(&path).filter(|p| p.is_absolute()).collect();
+    let is_there = |program: &str| places.iter().any(|p| is_program(&p.join(program)));
+    let mut servers = Vec::new();
+    for (name, program) in [("codex", "codex-acp"), ("claude", "claude-agent-acp")] {
+        let command = if is_there(program) {
+            vec![program.to_owned()]
+        } else if is_there(name) && is_there("npx") {
+            // The program itself does not speak the protocol, but there is an adapter for it.
+            vec!["npx".into(), "-y".into(), format!("@agentclientprotocol/{program}")]
+        } else {
+            continue;
+        };
+        servers.push(Server { name: name.into(), target: Target::Command(command) });
+    }
+    servers
+}
+
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn servers(command: ServersCommand, runtime: &tokio::runtime::Runtime) -> io::Result<()> {
+    let store = Store::of_user()?;
+    match command {
+        ServersCommand::List => {
+            let catalog = store.load()?;
+            for (server, notes) in &catalog.servers {
+                let mark = if catalog.default.as_ref() == Some(&server.name) { "*" } else { " " };
+                let account = if notes.needs_login { Some("login needed") } else { notes.account.as_deref() };
+                let line = format!("{mark} {}\t{}\t{}", server.name, server.target, account.unwrap_or_default());
+                println!("{}", acp_cli_core::text::reveal(line.trim_end()));
+            }
+            Ok(())
+        }
+        ServersCommand::Add { name, target } => {
+            // One word is read as it would be in the interface. The shell has already taken several apart.
+            let target = match target.as_slice() {
+                [one] => Target::parse(one).map_err(io::Error::other)?,
+                _ => Target::Command(target),
+            };
+            store.save(None, &Server { name, target })
+        }
+        ServersCommand::Test { name } => {
+            let catalog = store.load()?;
+            let agent = agent(find(&catalog, &name)?, Start::Choose, None)?;
+            runtime.block_on(headless::test(agent))
+        }
+        ServersCommand::Remove { name } => store.remove(&name),
+        ServersCommand::Default { name } => store.set_default(name.as_deref()),
+    }
 }

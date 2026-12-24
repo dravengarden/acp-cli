@@ -1,6 +1,6 @@
 # acp-cli: design
 
-Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stage 2 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
+Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stage 2 is done. Stage 3 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
 
 ## 1. Goal
 
@@ -22,7 +22,7 @@ Non-goals for the first release: several live servers or sessions in one process
 
 ## 2. Facts this design relies on
 
-Checked on 2026-12-23:
+Checked on 2026-12-23 and 2026-12-24:
 
 - ACP v2 is in Preview since 2026-11-20. It is ready to build on and not frozen.
 - The official Rust SDK `agent-client-protocol` 5.10.0 offers v2 behind `unstable_protocol_v2`. Its v2 API may change in a
@@ -34,6 +34,11 @@ Checked on 2026-12-23:
 - Codex and Grok Build both build their TUI on ratatui. Each TUI is more than 500,000 lines including tests and is tied to
   its own runtime, so neither can be forked cheaply. Grok Build is Apache-2.0 and has separate crates for its text area,
   inline viewport and Markdown, on ratatui 0.29.
+- Of the agents, `codex-acp` 2.17.0 and `claude-agent-acp` 0.119.2 answer with version 2. Grok Build 1.0.3 and Gemini CLI 0.55.1
+  answer with version 1.
+- Real agents differ where the protocol leaves room: Claude gives a thought and its answer the same message ID; output of a
+  command can come before the tool call that shows it; Codex refuses `session/new` without a login, while Claude creates the
+  session and fails the first turn; each marks a free answer in a form in its own `_meta` key. `scripted-agent` does these things.
 - Skymote is a TypeScript Worker with one Durable Object per session and a directory object per user. It has one owner and
   one static bearer token. Its event sockets hibernate. Its only sandbox today is an in-memory toy.
 
@@ -88,7 +93,7 @@ Several processes share these files:
 
 - Configuration written by the user and data written by the picker (last use, account label) are separate files.
 - Every change takes a cross-process lock, reads the file again, applies only its own change, and replaces the file.
-- Login, refresh, logout and removal of one server share a second lock. Inside it, the stored credential is read again; if
+- (Stage 3, the first stage with a credential of our own.) Login, refresh, logout and removal of one server share a second lock. Inside it, the stored credential is read again; if
   its generation changed, the new one is used. A late refresh cannot undo a logout.
 - If a refresh may have succeeded without being saved, the old token is not tried again. The user logs in.
 
@@ -108,6 +113,8 @@ Several processes share these files:
 - Quitting closes a stdio agent's input and ends it after a grace period. If it is working, the UI says so first. For a
   remote server, quitting only disconnects. Skymote then continues the work; other servers may cancel it, and the UI does not
   promise otherwise.
+- `/reconnect` tries again after a failure and returns to the open session. A prompt that was under way is shown as "may not have
+  arrived", and only the user can send it again.
 - Changing the session with `/resume` disconnects and connects again, so that no hidden session stays active and running
   work is not cancelled by a close.
 
@@ -124,14 +131,20 @@ Several processes share these files:
 
    + Add server
 
- Enter connect · a add · e edit · l log in/out · d default · x remove · type to filter
+ Enter connect · a add · e edit · d default · x remove · / filter · q quit
 ```
+
+`l` for the login to a remote server comes with stage 3. Letters are commands here, so a filter starts with `/`.
 
 - The picker itself contacts and starts nothing. Only the default server or a picked one is opened.
 - After connecting: log in if needed, then a new session, with `/resume` to pick an earlier one from this server.
 - Choosing another server from `/servers` closes this connection first, with a warning if that stops local work.
-- "Test" in the edit form reports each step: reachability, TLS, authentication, protocol version, capabilities.
-- The first start opens "add server" and offers agents found on `PATH`. It runs none before the user chooses.
+- `acp-cli servers test` reports each step: protocol version, login, sessions; for remote servers also reachability and TLS. It
+  creates nothing.
+- The first start offers the agents found on `PATH`, also an adapter through `npx` for a program that needs one. It runs none
+  before the user chooses.
+- Leaving a session whose work would stop asks first. `Shift+Tab` opens the modes and does not step to the next one, because that
+  may be one in which the agent no longer asks.
 - The status line always shows the server. It is also in the terminal title, together with the session title and state, so
   that tabs are easy to tell apart. A bell or notification reports a finished turn or a pending question.
 
@@ -141,9 +154,11 @@ Several processes share these files:
 acp-cli                                 # default server, or the picker
 acp-cli skymote                         # this server
 acp-cli skymote --resume [<session>]    # an earlier session
-acp-cli servers list|add|test|login|logout|remove
+acp-cli servers list|add|test|remove|default
+acp-cli servers login|logout            # stage 3
 acp-cli sessions list -s skymote
-acp-cli run -s skymote "fix the tests"  # headless; --json prints NDJSON
+acp-cli skymote --log wire.txt          # write down what is exchanged, readable only by the user
+acp-cli run -s skymote "fix the tests"  # stage 4: headless; --json prints NDJSON
 ```
 
 Headless runs refuse permission requests by default. A flag can allow them.
@@ -173,7 +188,7 @@ Performance gates, measured with 10,000 transcript items and one session streami
 - a byte limit for the transcript in memory; older content is written to a temporary private file and read when needed. The
   gate includes large tool output and repeated replay.
 
-`just bench` checks them. On Hawk under load: 10,000 entries open in 40 ms, key to screen is 1 to 3 ms at p95 while an answer
+`just bench` checks them. On Hawk under load: 10,000 entries open in 20 to 40 ms, key to screen is 1 to 3 ms at p95 while an answer
 streams, an idle session draws nothing, and memory stays at 20 MiB. The same measurement for Codex and Grok Build is open.
 
 Not there yet: `--inline`, image paste, Vim keys, remappable keys, the full-screen viewer, colors in command output, a history
@@ -264,11 +279,15 @@ The REST routes and the current script are removed only when `acp-cli` covers th
 | Stage | Content | Done when |
 | --- | --- | --- |
 | 1 | Core, fake backend, session view, composer | Performance gates pass; recorded sessions replay identically; CJK, resize, tmux and SSH checks pass |
-| 2 | ACP v2 over stdio, saved servers and picker, permissions, elicitation | Two different real agents work, and two processes change configuration and credentials at once without losing a change |
-| 3 | WebSocket; Skymote `/acp` with the owner token | A dropped connection never doubles a prompt, and an uncertain one is shown; replay across a page border loses nothing; updates arrive after both objects slept |
+| 2 | ACP v2 over stdio, saved servers and picker, permissions, elicitation | Two different real agents work, and several processes change the configuration at once without losing a change |
+| 3 | WebSocket; credential store; Skymote `/acp` with the owner token | Two processes change credentials at once without losing a change. A dropped connection never doubles a prompt, and an uncertain one is shown; replay across a page border loses nothing; updates arrive after both objects slept |
 | 4 | Remaining baseline, headless commands | Every row of section 5 is checked against Codex and Grok Build |
 | 5 | Skymote stage B login | Separate security review; a revoked device is refused |
 | 6 | Matrix backend, in the Matrix repository | Matrix uses the library without a change to ACP code |
+
+Stage 2 was checked with the real programs of `codex-acp` and `claude-agent-acp`, but with a scripted model behind them, because
+neither was logged in on the machine: edit, permission, command, end of the turn, list and resume. `just try-agent` repeats this
+with a real model.
 
 ## 10. Still to prove
 

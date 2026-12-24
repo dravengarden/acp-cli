@@ -1,6 +1,7 @@
 //! `acp-cli` in a pseudo terminal, with a screen that understands what it prints.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,21 +30,48 @@ pub struct Terminal {
     screen: Shared,
 }
 
+/// The agent for tests. Cargo builds it with the tests of the whole workspace.
+pub fn agent() -> PathBuf {
+    let agent = Path::new(env!("CARGO_BIN_EXE_acp-cli")).with_file_name("scripted-agent");
+    assert!(agent.exists(), "build it first: cargo build -p acp-cli-acp --features scripted");
+    agent
+}
+
+/// Run a command that needs no terminal, and return what it prints and whether it succeeds.
+pub fn command(home: &Path, arguments: &[&str]) -> (String, bool) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-cli"))
+        .args(arguments)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .current_dir(home)
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (String::from_utf8(text).unwrap(), output.status.success())
+}
+
 const FRAME_END: &[u8] = b"\x1b[?2026l";
 
 impl Terminal {
     pub fn start(arguments: &[&str], columns: u16, rows: u16) -> Self {
+        Self::start_in(Path::new(env!("CARGO_MANIFEST_DIR")), arguments, columns, rows)
+    }
+
+    /// The directory is the home of the user, too.
+    pub fn start_in(home: &Path, arguments: &[&str], columns: u16, rows: u16) -> Self {
         let size = PtySize { rows, cols: columns, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_acp-cli"));
-        command.args(["--theme", "dark"]);
         command.args(arguments);
+        command.args(["--theme", "dark"]);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env_remove("NO_COLOR");
         command.env_remove("VISUAL");
         command.env("EDITOR", "printf 'from the editor' >");
-        command.cwd(env!("CARGO_MANIFEST_DIR"));
+        command.env("XDG_CONFIG_HOME", home.join("config"));
+        command.env("XDG_STATE_HOME", home.join("state"));
+        command.cwd(home);
         let child = pair.slave.spawn_command(command).unwrap();
         let mut output = pair.master.try_clone_reader().unwrap();
         let screen = Screen { parser: vt100::Parser::new(rows, columns, 0), raw: Vec::new(), frames: 0 };

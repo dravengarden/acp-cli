@@ -1,12 +1,14 @@
 //! The interface in a terminal of its own.
 
 use std::io::{self, Write, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use acp_cli_core::backend::Connection;
-use acp_cli_core::event::Request;
+use acp_cli_core::event::{Envelope, Request};
+use acp_cli_core::model::Link;
+use acp_cli_core::servers::{Server, Store};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use crossterm::cursor::Show;
@@ -22,15 +24,16 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use futures::StreamExt;
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
+use ratatui::{Frame, Terminal};
 use terminal_colorsaurus::{QueryOptions, ThemeMode, theme_mode};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::app::{App, Effect, Options};
+use crate::servers::{Intent, Servers};
 use crate::theme::{Background, Theme, syntax};
 
 /// Text of the server is shown this often at most. Keys are answered at once.
@@ -39,13 +42,25 @@ const FRAME: Duration = Duration::from_millis(16);
 const BATCH: usize = 512;
 /// Files offered for `@`.
 const FILES: usize = 50_000;
+/// How long a backend may take to end. A program gets a chance to save its work, and is killed a little earlier than this.
+const ENDING: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
-    /// `None` asks the terminal.
-    pub background: Option<Background>,
     /// Where to look for files that are mentioned with `@`.
     pub files: Option<PathBuf>,
+    /// There are other servers to choose from.
+    pub servers: bool,
+}
+
+/// How a session on the screen ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The user wants another server, and not to quit.
+    pub servers: bool,
+    /// Who was logged in, as the server says it.
+    pub account: Option<String>,
+    pub needs_login: bool,
 }
 
 /// Restores the terminal when it is dropped.
@@ -117,140 +132,251 @@ impl Keys {
     }
 }
 
-/// What the interface needs from the machine it runs on.
-struct Host {
+/// The terminal of the process. It shows one thing after the other, and is restored when it is closed or dropped.
+pub struct Console {
     /// `None` while another program has the terminal.
     screen: Option<Screen>,
     terminal: Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>,
     keys: Keys,
     title: String,
-    root: Option<PathBuf>,
-    found: mpsc::Sender<Vec<String>>,
+    theme: Theme,
+    hangup: Signal,
+    terminate: Signal,
+    /// Ctrl+C in a program that has the terminal reaches us, too. Having a handler is enough to survive it.
+    _interrupt: Signal,
+    /// Backends that still end.
+    ending: Vec<JoinHandle<()>>,
 }
 
-impl Host {
-    fn draw(&mut self, app: &mut App, now: Instant) -> io::Result<()> {
-        app.tick(now);
+impl Console {
+    /// Take the terminal. Needs a running tokio runtime. No `background` asks the terminal for it.
+    ///
+    /// # Errors
+    /// If the terminal fails.
+    pub fn open(background: Option<Background>) -> io::Result<Self> {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            Screen::close();
+            hook(info);
+        }));
+        let theme = Theme::new(background.unwrap_or_else(ask_background));
+        std::thread::spawn(syntax);
+        Ok(Self {
+            screen: Some(Screen::open()?),
+            terminal: Terminal::new(CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout())))?,
+            keys: Keys::read(),
+            title: String::new(),
+            theme,
+            hangup: signal(SignalKind::hangup())?,
+            terminate: signal(SignalKind::terminate())?,
+            _interrupt: signal(SignalKind::interrupt())?,
+            ending: Vec::new(),
+        })
+    }
+
+    /// Give the terminal back, and wait a moment for programs that are still ending.
+    pub async fn close(mut self) {
+        drop(self.screen.take());
+        let ending = futures::future::join_all(std::mem::take(&mut self.ending));
+        // What takes longer is ended with the process.
+        let _ = tokio::time::timeout(ENDING, ending).await;
+    }
+
+    /// Let the user choose among the saved servers. `None` if they quit.
+    ///
+    /// # Errors
+    /// If the terminal fails.
+    pub async fn choose(
+        &mut self,
+        store: &Store,
+        found: Vec<Server>,
+        message: Option<String>,
+    ) -> io::Result<Option<Server>> {
+        let loaded = store.load();
+        let mut servers = Servers::new(self.theme, loaded.as_ref().cloned().unwrap_or_default(), found);
+        if let Some(message) = loaded.err().map(|e| e.to_string()).or(message) {
+            servers.fail(message);
+        }
+        repaint(&mut self.terminal)?;
+        loop {
+            self.show("acp-cli", |frame| servers.draw(frame))?;
+            let event = tokio::select! {
+                biased;
+                _ = self.hangup.recv() => return Ok(None),
+                _ = self.terminate.recv() => return Ok(None),
+                event = self.keys.events.recv() => match event {
+                    Some(event) => event?,
+                    None => return Ok(None),
+                },
+            };
+            let Some(intent) = servers.handle(&event) else { continue };
+            let (changed, then) = match intent {
+                Intent::Quit => return Ok(None),
+                Intent::Connect(server) => return Ok(Some(server)),
+                Intent::Save { old, server, connect } => {
+                    (store.save(old.as_deref(), &server), connect.then_some(server))
+                }
+                Intent::Remove(name) => (store.remove(&name), None),
+                Intent::Default(name) => (store.set_default(name.as_deref()), None),
+            };
+            match changed.and_then(|()| store.load()) {
+                Ok(catalog) => servers.show(catalog),
+                Err(e) => {
+                    servers.fail(e.to_string());
+                    continue;
+                }
+            }
+            if then.is_some() {
+                return Ok(then);
+            }
+        }
+    }
+
+    /// Show a connection until the user leaves it. The connection then ends by itself; [`Console::close`] waits for that.
+    ///
+    /// # Errors
+    /// If the terminal fails.
+    pub async fn run(&mut self, connection: Connection, settings: Settings) -> io::Result<Outcome> {
+        let Connection { requests, mut events } = connection;
+        let options = Options { files: settings.files.is_some(), servers: settings.servers };
+        let mut app = App::new(self.theme, options, Instant::now());
+        repaint(&mut self.terminal)?;
+        let result = self.session(&mut app, &requests, &mut events, settings.files).await;
+        drop(requests);
+        self.ending.push(tokio::spawn(async move { while events.recv().await.is_some() {} }));
+        let client = app.client();
+        Ok(Outcome {
+            servers: result?,
+            account: client.account().map(str::to_owned),
+            needs_login: client.link() == &Link::NeedsLogin,
+        })
+    }
+
+    /// Returns whether the user wants another server.
+    async fn session(
+        &mut self,
+        app: &mut App,
+        requests: &mpsc::Sender<Request>,
+        events: &mut mpsc::Receiver<Envelope>,
+        mut root: Option<PathBuf>,
+    ) -> io::Result<bool> {
+        let (found, mut files) = mpsc::channel(1);
+        let (mut typed, mut batch) = (Vec::with_capacity(BATCH), Vec::with_capacity(BATCH));
+        let mut connected = true;
+        let (mut drawn, mut due) = (Instant::now(), Some(Instant::now()));
+        loop {
+            let now = Instant::now();
+            if due.is_some_and(|at| at <= now) {
+                app.tick(now);
+                let title = app.title();
+                self.show(&title, |frame| app.draw(frame, now))?;
+                (drawn, due) = (now, app.wake(now));
+            }
+            let sleep = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let mut effects = Vec::new();
+            tokio::select! {
+                biased;
+                _ = self.hangup.recv() => return Ok(false),
+                _ = self.terminate.recv() => return Ok(false),
+                count = self.keys.events.recv_many(&mut typed, BATCH) => {
+                    if count == 0 {
+                        return Ok(false);
+                    }
+                    let now = Instant::now();
+                    // What was typed or scrolled meanwhile needs one frame, not one each.
+                    for event in typed.drain(..) {
+                        effects.extend(app.handle(event?, now));
+                    }
+                    due = Some(now);
+                }
+                count = events.recv_many(&mut batch, BATCH), if connected => {
+                    connected = count > 0;
+                    let now = Instant::now();
+                    for envelope in batch.drain(..) {
+                        effects.extend(app.apply(envelope, now));
+                    }
+                    let next = (drawn + FRAME).max(now);
+                    due = Some(due.map_or(next, |due| due.min(next)));
+                }
+                Some(list) = files.recv() => {
+                    app.files(list);
+                    due = Some(Instant::now());
+                }
+                () = sleep => {}
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Quit => return Ok(false),
+                    Effect::Servers => return Ok(true),
+                    Effect::ListFiles => {
+                        // Taken, so that it happens once.
+                        if let Some(root) = root.take() {
+                            let found = found.clone();
+                            std::thread::spawn(move || found.blocking_send(list_files(&root)));
+                        }
+                    }
+                    effect => {
+                        if let Some(Effect::Send(request)) = self.carry_out(effect, app).await? {
+                            // The backend is gone if this fails, and then it has said so.
+                            let _ = requests.send(request).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn show(&mut self, title: &str, draw: impl FnOnce(&mut Frame)) -> io::Result<()> {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        self.terminal.draw(|frame| app.draw(frame, now))?;
-        let title = app.title();
+        self.terminal.draw(draw)?;
         if title != self.title {
-            queue!(self.terminal.backend_mut(), SetTitle(&title))?;
-            self.title = title;
+            queue!(self.terminal.backend_mut(), SetTitle(title))?;
+            title.clone_into(&mut self.title);
         }
         execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)
     }
 
-    /// Returns whether to go on.
-    async fn carry_out(&mut self, effect: Effect, app: &mut App, requests: &mpsc::Sender<Request>) -> io::Result<bool> {
+    /// Do what the app asks for, and return what follows from it.
+    async fn carry_out(&mut self, effect: Effect, app: &mut App) -> io::Result<Option<Effect>> {
         match effect {
-            Effect::Send(request) => {
-                // The backend is gone if this fails, and then it has said so.
-                let _ = requests.send(request).await;
-            }
             Effect::Copy(text) => copy(&text, self.terminal.backend_mut())?,
             Effect::Notify(_) => execute!(self.terminal.backend_mut(), Print('\x07'))?,
             Effect::Repaint => repaint(&mut self.terminal)?,
-            Effect::ListFiles => {
-                // Taken, so that it happens once.
-                if let Some(root) = self.root.take() {
-                    let found = self.found.clone();
-                    std::thread::spawn(move || found.blocking_send(list_files(&root)));
-                }
-            }
             Effect::Edit(text) => {
-                // The editor must be the only one that reads the terminal.
-                self.keys.stop().await;
-                drop(self.screen.take());
-                let edited = edit(&text);
-                self.screen = Some(Screen::open()?);
-                self.keys = Keys::read();
-                repaint(&mut self.terminal)?;
+                let edited = self.lend(move || edit(&text)).await?;
                 app.edited(edited.ok().flatten().as_deref(), Instant::now());
             }
-            Effect::Quit => return Ok(false),
+            Effect::Run { command, environment } => {
+                let succeeded = self.lend(move || start(&command, environment)).await?;
+                return Ok(Some(app.ran(succeeded)));
+            }
+            Effect::Browse(address) => {
+                if browse(&address) {
+                    app.toast("Opened in the browser", Instant::now());
+                } else {
+                    copy(&address, self.terminal.backend_mut())?;
+                    app.toast("No browser here. The address is copied", Instant::now());
+                }
+            }
+            effect @ (Effect::Send(_) | Effect::ListFiles | Effect::Servers | Effect::Quit) => return Ok(Some(effect)),
         }
-        Ok(true)
+        Ok(None)
     }
-}
 
-/// Show a connection until the user leaves.
-///
-/// # Errors
-/// If the terminal fails.
-pub async fn run(connection: Connection, settings: Settings) -> io::Result<()> {
-    let Connection { requests, mut events } = connection;
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        Screen::close();
-        hook(info);
-    }));
-    let background = settings.background.unwrap_or_else(ask_background);
-    std::thread::spawn(syntax);
-
-    let mut app = App::new(Theme::new(background), Options { files: settings.files.is_some() }, Instant::now());
-    let (found, mut files) = mpsc::channel(1);
-    let mut host = Host {
-        screen: Some(Screen::open()?),
-        terminal: Terminal::new(CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout())))?,
-        keys: Keys::read(),
-        title: String::new(),
-        root: settings.files,
-        found,
-    };
-    let (mut hangup, mut terminate) = (signal(SignalKind::hangup())?, signal(SignalKind::terminate())?);
-    let (mut typed, mut batch) = (Vec::with_capacity(BATCH), Vec::with_capacity(BATCH));
-    let mut connected = true;
-    let (mut drawn, mut due) = (Instant::now(), Some(Instant::now()));
-
-    loop {
-        let now = Instant::now();
-        if due.is_some_and(|at| at <= now) {
-            host.draw(&mut app, now)?;
-            (drawn, due) = (now, app.wake(now));
-        }
-        let sleep = async {
-            match due {
-                Some(at) => tokio::time::sleep_until(at.into()).await,
-                None => std::future::pending().await,
-            }
-        };
-        let mut effects = Vec::new();
-        tokio::select! {
-            biased;
-            _ = hangup.recv() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
-            count = host.keys.events.recv_many(&mut typed, BATCH) => {
-                if count == 0 {
-                    return Ok(());
-                }
-                let now = Instant::now();
-                // What was typed or scrolled meanwhile needs one frame, not one each.
-                for event in typed.drain(..) {
-                    effects.extend(app.handle(event?, now));
-                }
-                due = Some(now);
-            }
-            count = events.recv_many(&mut batch, BATCH), if connected => {
-                connected = count > 0;
-                let now = Instant::now();
-                for envelope in batch.drain(..) {
-                    effects.extend(app.apply(envelope, now));
-                }
-                let next = (drawn + FRAME).max(now);
-                due = Some(due.map_or(next, |due| due.min(next)));
-            }
-            Some(list) = files.recv() => {
-                app.files(list);
-                due = Some(Instant::now());
-            }
-            () = sleep => {}
-        }
-        for effect in effects {
-            if !host.carry_out(effect, &mut app, &requests).await? {
-                return Ok(());
-            }
-        }
+    /// Let another program have the terminal. It must be the only one that reads it.
+    async fn lend<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+        self.keys.stop().await;
+        drop(self.screen.take());
+        let result = tokio::task::spawn_blocking(work).await;
+        self.screen = Some(Screen::open()?);
+        self.keys = Keys::read();
+        repaint(&mut self.terminal)?;
+        result.map_err(io::Error::other)
     }
 }
 
@@ -283,6 +409,33 @@ fn copy(text: &str, terminal: &mut impl Write) -> io::Result<()> {
     execute!(terminal, Print(format_args!("\x1b]52;c;{}\x07", BASE64_STANDARD.encode(text))))
 }
 
+/// Run a program in the terminal and return whether it succeeded.
+fn start(command: &[String], environment: Vec<(String, String)>) -> bool {
+    let Some((program, arguments)) = command.split_first() else { return false };
+    println!("Running {}", acp_cli_core::text::reveal(&command.join(" ")));
+    match Command::new(program).args(arguments).envs(environment).status() {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+/// Open an address in the browser of this machine. Returns whether that is possible.
+fn browse(address: &str) -> bool {
+    let is_web =
+        ["https://", "http://"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let program = match () {
+        // The browser would open where nobody sees it.
+        () if !is_web || set("SSH_CONNECTION") => return false,
+        () if cfg!(target_os = "macos") => "open",
+        () if set("WAYLAND_DISPLAY") || set("DISPLAY") => "xdg-open",
+        () => return false,
+    };
+    let quiet = Stdio::null;
+    let child = Command::new(program).arg(address).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn();
+    child.map(|mut child| std::thread::spawn(move || child.wait())).is_ok()
+}
+
 /// `None` if the editor reports a failure.
 fn edit(text: &str) -> io::Result<Option<String>> {
     let mut file = tempfile::Builder::new().prefix("prompt-").suffix(".md").tempfile()?;
@@ -299,7 +452,7 @@ fn edit(text: &str) -> io::Result<Option<String>> {
     Ok(Some(acp_cli_core::text::clean(&std::fs::read_to_string(file.path())?).into_owned()))
 }
 
-fn list_files(root: &std::path::Path) -> Vec<String> {
+fn list_files(root: &Path) -> Vec<String> {
     let walk = ignore::WalkBuilder::new(root).hidden(false).filter_entry(|e| e.file_name() != ".git").build();
     let mut files: Vec<String> = walk
         .filter_map(Result::ok)

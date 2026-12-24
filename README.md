@@ -3,14 +3,22 @@
 A terminal client for the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) v2. It remembers the ACP servers you
 have connected to, local or remote, and connects to the one you pick. It is a program and a library.
 
-Status: stage 1. The session view works against a built-in demo server; real servers come with stage 2. See
+Status: stage 2. Agents that run as a program on this machine work; remote servers come with stage 3. See
 [the design](docs/design.md).
 
 ```bash
-nix develop -c cargo run --release -- demo
+acp-cli                              # the default server, or a list to choose from
+acp-cli servers add codex codex-acp  # save one; a command or, later, an address
+acp-cli codex --resume               # choose an earlier session
+acp-cli servers test codex           # say what it offers, without creating anything
+acp-cli demo                         # a scripted agent that touches nothing
 ```
 
-Type anything to see a turn. `/long` streams a long answer, `/drop` loses the connection, `--history 10000` starts with a long
+In a session, `/resume`, `/new`, `/login`, `/reconnect` and `/servers` change what you are connected to, and `?` shows the keys.
+The agent must speak version 2 of the protocol. `codex-acp` 2.17 and `claude-agent-acp` 0.119 do; Grok Build 1.0.3 and Gemini
+CLI 0.55.1 offer only version 1.
+
+In the demo, type anything to see a turn. `/long` streams a long answer, `/drop` loses the connection, `--history 10000` starts with a long
 session, and `?` shows the keys.
 
 ## Layout
@@ -18,6 +26,7 @@ session, and `?` shows the keys.
 | Path | Content |
 | --- | --- |
 | `crates/core` | Model, reducer and backend interface. No ACP and no terminal types |
+| `crates/acp` | The backend for ACP v2, and an agent for tests that writes the protocol by hand |
 | `crates/tui` | The terminal interface, embeddable in another program |
 | `crates/cli` | The `acp-cli` program |
 | `vendor` | Text area and Markdown renderer from Grok Build, see [its README](vendor/README.md) |

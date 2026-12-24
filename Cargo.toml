@@ -11,12 +11,14 @@ publish = false
 repository = "https://github.com/dravengarden/acp-cli"
 
 [workspace.dependencies]
+acp-cli-acp = { path = "crates/acp" }
 acp-cli-core = { path = "crates/core" }
 acp-cli-tui = { path = "crates/tui" }
 xai-grok-markdown = { path = "vendor/markdown" }
 xai-grok-markdown-core = { path = "vendor/markdown-core" }
 xai-ratatui-textarea = { path = "vendor/textarea" }
 
+agent-client-protocol = { version = "=5.10.0", features = ["process", "unstable_protocol_v2"] }
 anstyle = "1.0"
 anstyle-lossy = "1.1.4"
 anstyle-syntect = "1.0.4"
@@ -44,6 +46,7 @@ terminal-colorsaurus = "1"
 textwrap = "0.16"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
+toml_edit = "0.25"
 tracing = "0.1"
 tui-scrollbar = "0.2"
 two-face = { version = "0.4", default-features = false, features = ["syntect-onig"] }

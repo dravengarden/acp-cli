@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use acp_cli_core::demo::entry;
 use acp_cli_core::event::{Action, Envelope, Event as Server, ToolPatch};
 use acp_cli_core::model::{
-    Activity, Answer, Capabilities, Choice, ChoiceKind, Command, Link, Question, Role, SessionId, Stop, SubmissionId,
+    Activity, Answer, Capabilities, Choice, ChoiceKind, Command, Field, FieldKind, FieldOption, FieldValue, Link,
+    Question, Role, SessionEntry, SessionId, Setting, SettingRole, SettingValue, Stop, SubmissionId, TextFormat,
     ToolContent,
 };
 use acp_cli_tui::{App, Background, Effect, Options, Theme};
@@ -24,7 +25,7 @@ struct Bench {
 impl Bench {
     fn new(width: u16, height: u16) -> Self {
         let now = Instant::now();
-        let app = App::new(Theme::new(Background::Dark), Options { files: true }, now);
+        let app = App::new(Theme::new(Background::Dark), Options { files: true, servers: true }, now);
         let mut bench =
             Self { app, terminal: Terminal::new(TestBackend::new(width, height)).unwrap(), now, generation: 1 };
         bench.connect(None);
@@ -114,7 +115,16 @@ fn lines(word: &str, count: usize) -> String {
 fn question(detail: String) -> Server {
     let choice = |id: &str, kind| Choice { id: id.into(), label: id.into(), kind };
     let choices = vec![choice("yes", ChoiceKind::Allow), choice("no", ChoiceKind::Reject)];
-    Server::Asked { question: Question { id: "q".into(), title: "Run it?".into(), detail: Some(detail), choices } }
+    Server::Asked {
+        question: Question {
+            id: "q".into(),
+            title: "Run it?".into(),
+            detail: Some(detail),
+            choices,
+            fields: Vec::new(),
+            link: None,
+        },
+    }
 }
 
 #[test]
@@ -291,7 +301,7 @@ fn a_click_opens_a_tool_call_in_place() {
     let output = lines("out", 60);
     let patch = ToolPatch {
         title: Some("make".into()),
-        content: Some(vec![ToolContent::Output { text: output }]),
+        content: Some(vec![ToolContent::output(output)]),
         ..ToolPatch::default()
     };
     b.server(Server::Tool { id: "t".into(), patch });
@@ -376,4 +386,192 @@ fn every_size_can_be_drawn() {
             _ => drop(b.key(KeyCode::F(1), KeyModifiers::NONE)),
         }
     }
+}
+
+// Forms, links and sessions.
+
+fn field(id: &str, required: bool, kind: FieldKind) -> Field {
+    Field { id: id.into(), label: format!("Which {id}?"), detail: None, required, kind, other: None }
+}
+
+fn options(ids: &[&str]) -> Vec<FieldOption> {
+    ids.iter().map(|id| FieldOption { id: (*id).into(), label: id.to_uppercase(), detail: None }).collect()
+}
+
+fn asks(b: &mut Bench, fields: Vec<Field>, link: Option<&str>) {
+    let choices = link.iter().map(|_| Choice { id: "open".into(), label: "Open it".into(), kind: ChoiceKind::Open });
+    let question = Question {
+        id: "q".into(),
+        title: "A few questions".into(),
+        detail: link.map(str::to_owned),
+        choices: choices.collect(),
+        fields,
+        link: link.map(str::to_owned),
+    };
+    b.server(Server::Asked { question });
+    b.now += Duration::from_secs(1);
+}
+
+fn answered(effects: &[Effect]) -> Option<&Answer> {
+    match sent(effects) {
+        Some(Action::Answer { answer, .. }) => Some(answer),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_form_asks_one_thing_after_the_other() {
+    let mut b = Bench::new(70, 24);
+    let color = Field {
+        other: Some("color_other".into()),
+        ..field("color", true, FieldKind::One { options: options(&["red", "blue"]), default: None })
+    };
+    let sizes = FieldKind::Many { options: options(&["s", "m", "l"]), default: vec!["m".into()], least: 2, most: None };
+    let count =
+        FieldKind::Text { default: String::new(), format: TextFormat::Integer { least: Some(1), most: Some(9) } };
+    asks(&mut b, vec![color, field("size", true, sizes), field("count", true, count)], None);
+    assert!(b.sees("1 of 3  Which color?") && b.sees("1. RED") && b.sees("3. Other …"));
+
+    b.press(KeyCode::Char('3'));
+    b.write("绿色");
+    assert!(b.sees("› 绿色") && b.sees("Esc back"));
+    b.press(KeyCode::Enter);
+    assert!(b.sees("2 of 3  Which size?") && b.sees("[x] M"));
+    // Too few.
+    b.press(KeyCode::Char('4'));
+    assert!(b.sees("Choose at least 2"));
+    b.press(KeyCode::Char('1'));
+    // Back shows what was said.
+    b.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(b.sees("Other: 绿色"));
+    b.press(KeyCode::Enter);
+    b.press(KeyCode::Enter);
+    b.press(KeyCode::Char('4'));
+
+    b.press(KeyCode::Enter);
+    assert!(b.sees("This needs an answer"));
+    b.write("12");
+    assert!(answered(&b.press(KeyCode::Enter)).is_none() && b.sees("The most is 9"));
+    b.press(KeyCode::Backspace);
+    let effects = b.press(KeyCode::Enter);
+    let text = |id: &str, text: &str| (id.to_owned(), FieldValue::Text(text.into()));
+    let wanted = Answer::Form(vec![
+        text("color_other", "绿色"),
+        ("size".into(), FieldValue::Many(vec!["m".into(), "s".into()])),
+        text("count", "1"),
+    ]);
+    assert_eq!(answered(&effects), Some(&wanted));
+    assert!(b.sees("Ask the agent"));
+}
+
+#[test]
+fn a_form_can_be_left_empty_declined_or_stopped() {
+    let mut b = Bench::new(70, 24);
+    let one = || field("color", false, FieldKind::One { options: options(&["red"]), default: None });
+    asks(&mut b, vec![one()], None);
+    assert!(b.sees("(optional)"));
+    assert_eq!(answered(&b.press(KeyCode::Char('2'))), Some(&Answer::Form(Vec::new())));
+    asks(&mut b, vec![one()], None);
+    assert_eq!(answered(&b.key(KeyCode::Char('x'), KeyModifiers::CONTROL)), Some(&Answer::Declined));
+    asks(&mut b, vec![one()], None);
+    assert_eq!(answered(&b.press(KeyCode::Esc)), Some(&Answer::Cancelled));
+}
+
+#[test]
+fn a_link_is_shown_and_opened_only_when_chosen() {
+    let mut b = Bench::new(70, 24);
+    asks(&mut b, Vec::new(), Some("https://example.com/allow"));
+    assert!(b.sees("https://example.com/allow"));
+    let effects = b.press(KeyCode::Enter);
+    assert!(effects.contains(&Effect::Browse("https://example.com/allow".into())), "{effects:?}");
+    assert_eq!(answered(&effects), Some(&Answer::Choice("open".into())));
+}
+
+#[test]
+fn a_patch_has_the_numbers_of_its_lines() {
+    let mut b = Bench::new(70, 24);
+    let text = "--- a/x.rs\n+++ b/x.rs\n@@ -98,3 +98,3 @@\n fn a() {\n-    old();\n+    new();\n }\n".into();
+    let patch = ToolPatch {
+        title: Some("Edit x.rs".into()),
+        content: Some(vec![ToolContent::Patch { text }]),
+        ..ToolPatch::default()
+    };
+    b.server(Server::Tool { id: "t".into(), patch });
+    for row in ["x.rs +1 -1", " 98   fn a() {", " 99 -     old();", " 99 +     new();", "100   }"] {
+        assert!(b.sees(row), "{row:?} in {:#?}", b.rows());
+    }
+}
+
+fn entry_of(id: &str) -> SessionEntry {
+    let updated = Some(acp_cli_core::servers::now() - 7200);
+    SessionEntry { id: id.into(), title: Some(format!("About {id}")), cwd: "/work".into(), updated }
+}
+
+fn list(b: &mut Bench) {
+    let event = Server::Sessions { sessions: vec![entry_of("s"), entry_of("other")] };
+    b.app.apply(Envelope { generation: b.generation, session: None, event }, b.now);
+}
+
+#[test]
+fn another_session_is_opened_from_a_list() {
+    let mut b = Bench::new(70, 24);
+    b.write("/resume");
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::ListSessions));
+    assert!(b.sees("Looking for sessions"));
+    list(&mut b);
+    assert!(b.sees("open now · 2h ago") && b.sees("About other"));
+    b.write("other");
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Open { session: Some(entry_of("other")) }));
+}
+
+#[test]
+fn the_list_comes_by_itself_without_a_session() {
+    let mut b = Bench::new(70, 24);
+    b.app = App::new(Theme::new(Background::Dark), Options::default(), b.now);
+    let link = Server::Link { link: Link::Ready };
+    b.app.apply(Envelope { generation: 1, session: None, event: link }, b.now);
+    assert!(b.sees("No session is open"));
+    list(&mut b);
+    b.press(KeyCode::Down);
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Open { session: Some(entry_of("other")) }));
+}
+
+#[test]
+fn work_is_not_stopped_by_accident() {
+    let mut b = Bench::new(70, 24);
+    let capabilities = Capabilities { local: true, ..Capabilities::default() };
+    let hello = Server::Hello { server: "test".into(), capabilities };
+    b.app.apply(Envelope { generation: 1, session: None, event: hello }, b.now);
+    b.server(Server::Activity { activity: Activity::Running });
+    let quit = |b: &mut Bench| {
+        b.write("/quit");
+        b.press(KeyCode::Enter)
+    };
+    assert!(quit(&mut b).is_empty() && b.sees("leaving stops it"));
+    assert!(b.press(KeyCode::Enter).is_empty(), "the first entry stays");
+    quit(&mut b);
+    b.press(KeyCode::Down);
+    assert_eq!(b.press(KeyCode::Enter), [Effect::Quit]);
+    assert!(b.key(KeyCode::Char('d'), KeyModifiers::CONTROL).is_empty());
+    assert_eq!(b.key(KeyCode::Char('d'), KeyModifiers::CONTROL), [Effect::Quit]);
+}
+
+#[test]
+fn the_mode_is_chosen_and_not_just_changed() {
+    let mut b = Bench::new(70, 24);
+    let value =
+        |id: &str| SettingValue { id: id.into(), name: id.to_uppercase(), detail: Some(format!("Detail of {id}")) };
+    let setting = Setting {
+        id: "mode".into(),
+        name: "Mode".into(),
+        role: SettingRole::Mode,
+        value: "ask".into(),
+        values: vec![value("ask"), value("all")],
+    };
+    b.server(Server::Settings { settings: vec![setting] });
+    assert!(b.key(KeyCode::BackTab, KeyModifiers::SHIFT).is_empty());
+    assert!(b.sees("current · Detail of ask"));
+    b.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    let wanted = Action::Set { setting: "mode".into(), value: "all".into() };
+    assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&wanted));
 }

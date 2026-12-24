@@ -11,6 +11,7 @@ pub mod demo;
 pub mod event;
 pub mod model;
 pub mod record;
+pub mod servers;
 pub mod state;
 pub mod text;
 pub mod transcript;

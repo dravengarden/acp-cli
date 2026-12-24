@@ -121,15 +121,31 @@ pub enum ToolContent {
     /// Markdown.
     Text { text: String },
     /// Output of a command, as it is.
-    Output { text: String },
+    Output {
+        /// Names the command, so that its output can arrive on its own. When a call gets new content without a text for a
+        /// command it already had, the text stays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+        text: String,
+        /// How the command ended, if that is worth knowing, such as `exit code 1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<String>,
+    },
     /// A changed file. No `old` means that it is new.
     Diff { path: String, old: Option<String>, new: String },
+    /// Changed files as a patch in the format of Git.
+    Patch { text: String },
 }
 
 impl ToolContent {
+    #[must_use]
+    pub fn output(text: impl Into<String>) -> Self {
+        Self::Output { terminal: None, text: text.into(), end: None }
+    }
+
     fn bytes(&self) -> usize {
         match self {
-            Self::Text { text } | Self::Output { text } => text.len(),
+            Self::Text { text } | Self::Output { text, .. } | Self::Patch { text } => text.len(),
             Self::Diff { path, old, new } => path.len() + old.as_ref().map_or(0, String::len) + new.len(),
         }
     }
@@ -143,6 +159,63 @@ pub struct Question {
     /// What exactly is asked for, such as the full command.
     pub detail: Option<String>,
     pub choices: Vec<Choice>,
+    /// Asked one after the other instead of the choices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field>,
+    /// The address that a choice of the kind [`ChoiceKind::Open`] or [`ChoiceKind::Copy`] is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// One value of a form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub required: bool,
+    pub kind: FieldKind,
+    /// Another field, for an answer in the user's own words instead of one of the options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FieldKind {
+    Text { default: String, format: TextFormat },
+    One { options: Vec<FieldOption>, default: Option<String> },
+    Many { options: Vec<FieldOption>, default: Vec<String>, least: usize, most: Option<usize> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextFormat {
+    /// Any text of so many characters.
+    Any {
+        least: usize,
+        most: Option<usize>,
+    },
+    Number,
+    Integer {
+        least: Option<i64>,
+        most: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldOption {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldValue {
+    Text(String),
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +232,10 @@ pub enum ChoiceKind {
     AllowAlways,
     Reject,
     RejectAlways,
+    /// Open the link of the question.
+    Open,
+    /// Copy the link of the question.
+    Copy,
     Other,
 }
 
@@ -166,6 +243,11 @@ pub enum ChoiceKind {
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Choice(String),
+    /// The values by the names of their fields. A field without an answer is missing.
+    Form(Vec<(String, FieldValue)>),
+    /// No answer, but the work may go on.
+    Declined,
+    /// No answer, and the work stops.
     Cancelled,
 }
 
@@ -217,6 +299,22 @@ pub enum Link {
 pub struct Capabilities {
     /// The server states that it recognizes a prompt that is sent again, also after a lost connection.
     pub keeps_submissions: bool,
+    /// The server runs on this machine and its work ends with the connection.
+    #[serde(default)]
+    pub local: bool,
+    /// There is a way to log in.
+    #[serde(default)]
+    pub login: bool,
+}
+
+/// An earlier session that can be opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    pub id: SessionId,
+    pub title: Option<String>,
+    pub cwd: String,
+    /// Seconds since 1970.
+    pub updated: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +328,8 @@ pub struct Command {
 pub struct Setting {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub role: SettingRole,
     pub value: String,
     pub values: Vec<SettingValue>,
 }
@@ -238,6 +338,19 @@ pub struct Setting {
 pub struct SettingValue {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// What a setting is about, as far as an interface treats it differently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingRole {
+    Model,
+    Effort,
+    Mode,
+    #[default]
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

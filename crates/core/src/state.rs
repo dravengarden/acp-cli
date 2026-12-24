@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use crate::event::{Action, Envelope, Event, Request, ToolPatch};
 use crate::model::{
-    Activity, Answer, Capabilities, Command, Item, ItemId, Link, PlanStep, Question, QuestionId, Role, SessionId,
-    Setting, Stop, SubmissionId, ToolCall, ToolContent, Usage,
+    Activity, Answer, Capabilities, Command, FieldKind, Item, ItemId, Link, PlanStep, Question, QuestionId, Role,
+    SessionEntry, SessionId, Setting, Stop, SubmissionId, ToolCall, ToolContent, Usage,
 };
 use crate::text::{clean, reveal};
 use crate::transcript::Transcript;
@@ -87,6 +87,10 @@ pub struct Client {
     /// History that is being received. It replaces the view only when it is complete.
     replays: HashMap<SessionId, Session>,
     outbox: Vec<Outgoing>,
+    /// Questions that belong to no session, such as how to log in.
+    questions: Vec<Question>,
+    account: Option<String>,
+    sessions: Option<Vec<SessionEntry>>,
 }
 
 impl Client {
@@ -115,10 +119,28 @@ impl Client {
         &self.outbox
     }
 
-    /// The first question that waits, with the session that asks it.
     #[must_use]
-    pub fn question(&self) -> Option<(&Session, &Question)> {
-        self.root.iter().chain(&self.children).find_map(|s| s.questions.first().map(|q| (s, q)))
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    /// Who is logged in, as the server says it.
+    #[must_use]
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// Earlier sessions, once they were listed.
+    #[must_use]
+    pub fn sessions(&self) -> Option<&[SessionEntry]> {
+        self.sessions.as_deref()
+    }
+
+    /// The first question that waits, with the session that asks it, if it is one.
+    #[must_use]
+    pub fn question(&self) -> Option<(Option<&Session>, &Question)> {
+        let in_sessions = || self.root.iter().chain(&self.children).find_map(|s| Some((Some(s), s.questions.first()?)));
+        self.questions.first().map(|q| (None, q)).or_else(in_sessions)
     }
 
     /// Whether requests can be sent now.
@@ -148,6 +170,18 @@ impl Client {
                 self.server = one_line(&server);
                 self.capabilities = capabilities;
             }
+            (None, Event::Account { label }) => self.account = label.map(|l| one_line(&l)),
+            (None, Event::Sessions { mut sessions }) => {
+                for s in &mut sessions {
+                    s.title = s.title.as_deref().map(one_line);
+                }
+                self.sessions = Some(sessions);
+            }
+            (None, Event::Asked { question }) => {
+                ask(&mut self.questions, question);
+                return Some(Signal::Asked);
+            }
+            (None, Event::Settled { id }) => self.questions.retain(|q| q.id != id),
             (Some(id), Event::Opened { title, cwd, parent }) => self.open(id, title, &cwd, parent),
             (Some(id), Event::ReplayStarted) => {
                 if let Some(s) = self.find(&id) {
@@ -224,6 +258,7 @@ impl Client {
     /// The connection is gone: nothing that was under way can be relied on.
     fn lost(&mut self) {
         self.replays.clear();
+        self.questions.clear();
         for o in &mut self.outbox {
             if matches!(o.delivery, Delivery::Sent | Delivery::Visible) {
                 o.delivery = Delivery::Unknown;
@@ -289,13 +324,22 @@ impl Client {
 
     /// Answer a question. It disappears at once, so that it cannot be answered twice.
     pub fn answer(&mut self, id: &QuestionId, answer: Answer) -> Option<Request> {
+        let generation = self.generation;
+        if self.questions.iter().any(|q| q.id == *id) {
+            self.questions.retain(|q| q.id != *id);
+            let action = Action::Answer { question: id.clone(), answer };
+            return Some(Request { generation, session: None, action });
+        }
         if self.link != Link::Ready {
             return None;
         }
-        let generation = self.generation;
         let s = self.root.iter_mut().chain(&mut self.children).find(|s| s.questions.iter().any(|q| q.id == *id))?;
         s.questions.retain(|q| q.id != *id);
-        Some(Request { generation, session: s.id.clone(), action: Action::Answer { question: id.clone(), answer } })
+        Some(Request {
+            generation,
+            session: Some(s.id.clone()),
+            action: Action::Answer { question: id.clone(), answer },
+        })
     }
 
     #[must_use]
@@ -306,8 +350,44 @@ impl Client {
         self.request(Action::Set { setting: setting.to_owned(), value: value.to_owned() })
     }
 
+    /// Ask for earlier sessions. The old list is forgotten.
+    pub fn list_sessions(&mut self) -> Option<Request> {
+        self.sessions = None;
+        (self.link == Link::Ready).then(|| self.connection_request(Action::ListSessions))
+    }
+
+    /// Open another session, or a new one. `None` while a connection is being made.
+    #[must_use]
+    pub fn open_session(&self, session: Option<SessionEntry>) -> Option<Request> {
+        let making = matches!(self.link, Link::Connecting | Link::Reconnecting { .. });
+        (!making).then(|| self.connection_request(Action::Open { session }))
+    }
+
+    /// Try again after the connection failed for good.
+    #[must_use]
+    pub fn reconnect(&self) -> Option<Request> {
+        let failed = matches!(self.link, Link::Failed { .. } | Link::NeedsLogin | Link::Incompatible { .. });
+        failed.then(|| self.connection_request(Action::Reconnect))
+    }
+
+    /// Ask the server how to log in. `None` if it offers no way.
+    #[must_use]
+    pub fn log_in(&self) -> Option<Request> {
+        (self.link == Link::Ready && self.capabilities.login).then(|| self.connection_request(Action::Login))
+    }
+
+    /// The program that the server asked to run has ended.
+    #[must_use]
+    pub fn ran(&self, succeeded: bool) -> Request {
+        self.connection_request(Action::Ran { succeeded })
+    }
+
+    fn connection_request(&self, action: Action) -> Request {
+        Request { generation: self.generation, session: None, action }
+    }
+
     fn request(&self, action: Action) -> Option<Request> {
-        Some(Request { generation: self.generation, session: self.root.as_ref()?.id.clone(), action })
+        Some(Request { generation: self.generation, session: Some(self.root.as_ref()?.id.clone()), action })
     }
 }
 
@@ -323,6 +403,26 @@ fn message(role: Role) -> Item {
         Role::Assistant => Item::Assistant { text },
         Role::Thought => Item::Thought { text },
     }
+}
+
+fn ask(questions: &mut Vec<Question>, mut question: Question) {
+    question.title = one_line(&question.title);
+    question.detail = question.detail.as_deref().map(reveal);
+    for c in &mut question.choices {
+        c.label = one_line(&c.label);
+    }
+    for f in &mut question.fields {
+        f.label = one_line(&f.label);
+        f.detail = f.detail.as_deref().map(reveal);
+        if let FieldKind::One { options, .. } | FieldKind::Many { options, .. } = &mut f.kind {
+            for o in options {
+                o.label = one_line(&o.label);
+                o.detail = o.detail.as_deref().map(one_line);
+            }
+        }
+    }
+    questions.retain(|q| q.id != question.id);
+    questions.push(question);
 }
 
 fn update(s: &mut Session, event: Event) {
@@ -355,38 +455,35 @@ fn update(s: &mut Session, event: Event) {
             },
         ),
         Event::Tool { id, patch } => tool(s, &id, patch),
-        Event::ToolOutput { id, text: more } => s.transcript.upsert(
+        Event::ToolContentAdded { id, content } => s.transcript.upsert(
             &id,
             || Item::Tool(ToolCall::default()),
             |item| {
                 if let Item::Tool(call) = item {
-                    let more = clean(&more);
-                    if let Some(ToolContent::Output { text }) = call.content.last_mut() {
-                        text.push_str(&more);
-                    } else {
-                        call.content.push(ToolContent::Output { text: more.into_owned() });
-                    }
+                    call.content.push(part(content, |_| None));
+                }
+            },
+        ),
+        Event::ToolOutput { id, terminal, text, whole, end } => s.transcript.upsert(
+            &id,
+            || Item::Tool(ToolCall::default()),
+            |item| {
+                if let Item::Tool(call) = item {
+                    output(call, terminal, &text, whole, end);
                 }
             },
         ),
         Event::Notice { id, level, text } => {
             s.transcript.upsert(&id, || Item::Notice { level, text: clean(&text).into_owned() }, |_| {});
         }
-        Event::Asked { mut question } => {
-            question.title = one_line(&question.title);
-            question.detail = question.detail.as_deref().map(reveal);
-            for c in &mut question.choices {
-                c.label = one_line(&c.label);
-            }
-            s.questions.retain(|q| q.id != question.id);
-            s.questions.push(question);
-        }
+        Event::Asked { question } => ask(&mut s.questions, question),
         Event::Settled { id } => s.questions.retain(|q| q.id != id),
         Event::Settings { mut settings } => {
             for setting in &mut settings {
                 setting.name = one_line(&setting.name);
                 for v in &mut setting.values {
                     v.name = one_line(&v.name);
+                    v.detail = v.detail.as_deref().map(one_line);
                 }
             }
             s.settings = settings;
@@ -408,12 +505,57 @@ fn update(s: &mut Session, event: Event) {
         // Handled by the client.
         Event::Link { .. }
         | Event::Hello { .. }
+        | Event::Account { .. }
+        | Event::Sessions { .. }
+        | Event::Run { .. }
         | Event::Opened { .. }
         | Event::ReplayStarted
         | Event::ReplayFinished
         | Event::ReplayAborted
         | Event::PromptInserted { .. }
         | Event::PromptRefused { .. } => {}
+    }
+}
+
+/// Clean a part of a tool call. `kept` finds the output that a command already has.
+fn part(content: ToolContent, kept: impl Fn(&str) -> Option<(String, Option<String>)>) -> ToolContent {
+    match content {
+        ToolContent::Text { text } => ToolContent::Text { text: clean(&text).into_owned() },
+        ToolContent::Output { terminal, text, end } => {
+            let kept = terminal.as_deref().filter(|_| text.is_empty()).and_then(kept);
+            let (text, end) = kept.unwrap_or_else(|| (clean(&text).into_owned(), end));
+            ToolContent::Output { terminal, text, end }
+        }
+        ToolContent::Patch { text } => ToolContent::Patch { text: clean(&text).into_owned() },
+        ToolContent::Diff { path, old, new } => ToolContent::Diff {
+            path: reveal(&path),
+            old: old.map(|o| clean(&o).into_owned()),
+            new: clean(&new).into_owned(),
+        },
+    }
+}
+
+/// Add to the output of a command, or replace it.
+fn output(call: &mut ToolCall, wanted: Option<String>, more: &str, whole: bool, ended: Option<String>) {
+    let more = clean(more);
+    let found = call.content.iter_mut().rev().find_map(|c| match c {
+        ToolContent::Output { terminal, text, end } if wanted.is_none() || *terminal == wanted => Some((text, end)),
+        _ => None,
+    });
+    let ended = ended.map(|e| one_line(&e));
+    match found {
+        Some((text, end)) => {
+            if whole {
+                text.clear();
+            }
+            text.push_str(&more);
+            if ended.is_some() {
+                *end = ended;
+            }
+        }
+        None => {
+            call.content.push(ToolContent::Output { terminal: wanted, text: more.into_owned(), end: ended });
+        }
     }
 }
 
@@ -433,18 +575,16 @@ fn tool(s: &mut Session, id: &ItemId, patch: ToolPatch) {
                 call.status = status;
             }
             if let Some(content) = patch.content {
-                call.content = content
-                    .into_iter()
-                    .map(|c| match c {
-                        ToolContent::Text { text } => ToolContent::Text { text: clean(&text).into_owned() },
-                        ToolContent::Output { text } => ToolContent::Output { text: clean(&text).into_owned() },
-                        ToolContent::Diff { path, old, new } => ToolContent::Diff {
-                            path: reveal(&path),
-                            old: old.map(|o| clean(&o).into_owned()),
-                            new: clean(&new).into_owned(),
-                        },
+                let old = std::mem::take(&mut call.content);
+                let kept = |wanted: &str| {
+                    old.iter().find_map(|c| match c {
+                        ToolContent::Output { terminal: Some(t), text, end } if t == wanted => {
+                            Some((text.clone(), end.clone()))
+                        }
+                        _ => None,
                     })
-                    .collect();
+                };
+                call.content = content.into_iter().map(|c| part(c, kept)).collect();
             }
         },
     );

@@ -11,7 +11,8 @@ use crate::backend::{Backend, Connection, Port, channel};
 use crate::event::{Action, Envelope, Event, Request, ToolPatch};
 use crate::model::{
     Activity, Answer, Capabilities, Choice, ChoiceKind, Command, ItemId, Level, Link, PlanStep, Question, Role,
-    SessionId, Setting, SettingValue, Stop, SubmissionId, ToolContent, ToolKind, ToolStatus, Usage,
+    SessionEntry, SessionId, Setting, SettingRole, SettingValue, Stop, SubmissionId, ToolContent, ToolKind, ToolStatus,
+    Usage,
 };
 
 /// Options of the scripted server.
@@ -43,6 +44,7 @@ impl Backend for Demo {
                 next: 0,
                 held: Vec::new(),
                 model: "fast".into(),
+                session: "demo".into(),
             };
             // The interface is gone when this fails, and then there is nobody to tell.
             let _ = server.run(self.history).await;
@@ -74,16 +76,15 @@ struct Server {
     next: u64,
     held: Vec<(SubmissionId, String)>,
     model: String,
+    session: SessionId,
 }
-
-const SESSION: &str = "demo";
 
 impl Server {
     async fn run(mut self, history: usize) -> Step {
         self.connection(Event::Link { link: Link::Connecting }).await?;
         self.connection(Event::Hello {
             server: "demo".into(),
-            capabilities: Capabilities { keeps_submissions: false },
+            capabilities: Capabilities { keeps_submissions: false, local: true, login: false },
         })
         .await?;
         self.open(history).await?;
@@ -116,9 +117,16 @@ impl Server {
     }
 
     async fn settings(&self) -> Step {
-        let values =
-            [("fast", "Fast"), ("deep", "Deep")].map(|(i, n)| SettingValue { id: i.into(), name: n.into() }).to_vec();
-        let model = Setting { id: "model".into(), name: "Model".into(), value: self.model.clone(), values };
+        let values = [("fast", "Fast"), ("deep", "Deep")]
+            .map(|(i, n)| SettingValue { id: i.into(), name: n.into(), detail: None })
+            .to_vec();
+        let model = Setting {
+            id: "model".into(),
+            name: "Model".into(),
+            role: SettingRole::Model,
+            value: self.model.clone(),
+            values,
+        };
         self.send(Event::Settings { settings: vec![model] }).await
     }
 
@@ -128,7 +136,7 @@ impl Server {
     }
 
     async fn send(&self, event: Event) -> Step {
-        let envelope = Envelope { generation: self.generation, session: Some(SessionId::from(SESSION)), event };
+        let envelope = Envelope { generation: self.generation, session: Some(self.session.clone()), event };
         self.events.send(envelope).await.map_err(|_| Closed)
     }
 
@@ -148,7 +156,27 @@ impl Server {
                 self.model = value;
                 self.settings().await?;
             }
-            Action::Set { .. } | Action::Answer { .. } | Action::Cancel => {}
+            Action::ListSessions => {
+                let entry = |n: usize| SessionEntry {
+                    id: SessionId(format!("demo-{n}")),
+                    title: Some(format!("Earlier session {n}")),
+                    cwd: "/work/demo".into(),
+                    updated: None,
+                };
+                self.connection(Event::Sessions { sessions: (1..=3).map(entry).collect() }).await?;
+            }
+            Action::Open { session } => {
+                self.generation += 1;
+                self.session = session.map_or_else(|| SessionId(format!("new-{}", self.generation)), |s| s.id);
+                self.held.clear();
+                self.open(0).await?;
+            }
+            Action::Set { .. }
+            | Action::Answer { .. }
+            | Action::Cancel
+            | Action::Reconnect
+            | Action::Login
+            | Action::Ran { .. } => {}
         }
         Ok(())
     }
@@ -198,7 +226,13 @@ impl Server {
                     None => return Err(Interrupt::Closed),
                     Some(Request { action: Action::Cancel, .. }) => return Err(Interrupt::Cancelled),
                     Some(Request { action: Action::Answer { answer, .. }, .. }) => return Ok(Some(answer)),
-                    Some(request) => self.take(request).await?,
+                    Some(request) => {
+                        let leaves = matches!(request.action, Action::Open { .. });
+                        self.take(request).await?;
+                        if leaves {
+                            return Err(Interrupt::Cancelled);
+                        }
+                    }
                 },
             }
         }
@@ -244,6 +278,8 @@ impl Server {
             title: "Run this command?".into(),
             detail: Some("cargo test --workspace --all-features".into()),
             choices: choices.map(|(id, label, kind)| Choice { id: id.into(), label: label.into(), kind }).to_vec(),
+            fields: Vec::new(),
+            link: None,
         };
         self.send(Event::Asked { question }).await?;
         self.send(Event::Activity { activity: Activity::Waiting }).await?;
@@ -265,7 +301,7 @@ impl Server {
         .await?;
         let read = self.tool("Read src/lib.rs", ToolKind::Read).await?;
         self.pause(self.pace * 20).await?;
-        self.status(&read, ToolStatus::Done, Some(vec![ToolContent::Output { text: OLD.into() }])).await?;
+        self.status(&read, ToolStatus::Done, Some(vec![ToolContent::output(OLD)])).await?;
         self.plan(1).await?;
         self.stream(Role::Assistant, &format!("You asked: *{}*\n\nI fix the greeting now.", prompt.trim())).await?;
         let edit = self.tool("Edit src/lib.rs", ToolKind::Edit).await?;
@@ -277,7 +313,8 @@ impl Server {
         if self.ask().await? {
             for n in 1..=24 {
                 let line = format!("test greeting::case_{n:02} ... \u{1b}[32mok\u{1b}[0m\n");
-                self.send(Event::ToolOutput { id: test.clone(), text: line }).await?;
+                self.send(Event::ToolOutput { id: test.clone(), terminal: None, text: line, whole: false, end: None })
+                    .await?;
                 self.pause(self.pace * 3).await?;
             }
             self.status(&test, ToolStatus::Done, None).await?;
@@ -328,7 +365,7 @@ pub fn entry(n: usize) -> Event {
                 let _ = writeln!(all, "{l:>4}  line {l} of entry {n}");
                 all
             });
-            let content = Some(vec![ToolContent::Output { text: output }]);
+            let content = Some(vec![ToolContent::output(output)]);
             let (title, kind) = (Some(format!("cat src/file_{n}.rs")), Some(ToolKind::Execute));
             Event::Tool { id, patch: ToolPatch { title, kind, status: Some(ToolStatus::Done), content } }
         }

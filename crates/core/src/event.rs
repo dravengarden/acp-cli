@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Activity, Answer, Capabilities, Command, ItemId, Level, Link, PlanStep, Question, QuestionId, Role, SessionId,
-    Setting, SubmissionId, ToolContent, ToolKind, ToolStatus, Usage,
+    Activity, Answer, Capabilities, Command, ItemId, Level, Link, PlanStep, Question, QuestionId, Role, SessionEntry,
+    SessionId, Setting, SubmissionId, ToolContent, ToolKind, ToolStatus, Usage,
 };
 
 /// An event with its origin.
@@ -27,6 +27,19 @@ pub enum Event {
     Hello {
         server: String,
         capabilities: Capabilities,
+    },
+    /// Who the server says is logged in.
+    Account {
+        label: Option<String>,
+    },
+    /// Earlier sessions, newest first.
+    Sessions {
+        sessions: Vec<SessionEntry>,
+    },
+    /// The user has to work with this program in the terminal. [`Action::Ran`] tells that it ended.
+    Run {
+        command: Vec<String>,
+        environment: Vec<(String, String)>,
     },
 
     // A session.
@@ -64,10 +77,22 @@ pub enum Event {
         id: ItemId,
         patch: ToolPatch,
     },
-    /// Add to the last output of a tool call.
+    /// Add a part to a tool call.
+    ToolContentAdded {
+        id: ItemId,
+        content: ToolContent,
+    },
+    /// Add to an output of a tool call: that of the given command, or else the last.
     ToolOutput {
         id: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
         text: String,
+        /// The text is all of the output so far.
+        #[serde(default)]
+        whole: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<String>,
     },
     Notice {
         id: ItemId,
@@ -122,7 +147,8 @@ pub struct ToolPatch {
 pub struct Request {
     /// The connection the user was looking at. A backend must refuse a request for an earlier one.
     pub generation: u64,
-    pub session: SessionId,
+    /// `None` for what belongs to the connection.
+    pub session: Option<SessionId>,
     pub action: Action,
 }
 
@@ -142,5 +168,19 @@ pub enum Action {
     Set {
         setting: String,
         value: String,
+    },
+    /// Send [`Event::Sessions`].
+    ListSessions,
+    /// Leave the open session and open another, or a new one.
+    Open {
+        session: Option<SessionEntry>,
+    },
+    /// Try again after a failure.
+    Reconnect,
+    /// Ask how to log in.
+    Login,
+    /// The program of [`Event::Run`] ended.
+    Ran {
+        succeeded: bool,
     },
 }
