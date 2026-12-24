@@ -1,6 +1,6 @@
 # acp-cli: design
 
-Status: stage 1 is done except for the comparison with Codex and Grok Build, which stage 4 finishes. Stages 2 and 3 are done; the Skymote side of stage 3 is not deployed. Stage 4 is next. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
+Status: stages 1 to 4 are done, and the Skymote side of stage 3 is deployed. Stage 5 needs a security review first. Draft 2 was reviewed by Astra 6.3 Max; its confirmed findings are fixed here.
 
 ## 1. Goal
 
@@ -342,8 +342,9 @@ Stage 3 was checked with a real Skymote in `wrangler dev`, with the scripted mod
 purpose: 70 turns, one connection lost before a prompt arrived and one after, a second client that reads the history, one
 that reads more than a megabyte, and a prompt after both objects slept. `just try-skymote <checkout>` repeats this. The keychain of macOS is only compiled, not tried.
 
-Stage 4 was checked with the agent of the tests, in a PTY, and against the other two as section 5.1 says. Images, copies and
-going back were not tried with a real agent, because none was logged in. The clipboard of macOS is only compiled.
+Stage 4 was checked in a PTY with the agent of the tests, against the other two as section 5.1 says, and with the real programs of
+`codex-acp` and `claude-agent-acp` with a scripted model behind them: an image, another title, a copy, going back, going on from
+there, and deleting. Codex refuses to delete a session that has a copy. The clipboard of macOS is only compiled.
 
 ## 10. What was proved first
 

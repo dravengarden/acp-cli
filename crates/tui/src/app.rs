@@ -323,7 +323,10 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, now: Instant) {
-        self.toast = Some(Toast { text: text.into(), until: now + TOAST });
+        let text = text.into();
+        // A sentence takes longer to read than a word.
+        let time = if text.len() > 60 { 3 * TOAST } else { TOAST };
+        self.toast = Some(Toast { text, until: now + time });
     }
 
     /// Take in an event of the terminal.

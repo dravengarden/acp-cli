@@ -23,7 +23,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 impl App {
     /// The lines above the composer, and the rows of what is written or asked.
     fn parts(&self, width: u16, height: u16, spinner: &'static str, now: Instant) -> (Vec<Line<'static>>, u16, u16) {
-        let work = self.work(width, spinner, now);
+        let mut work = self.work(width, spinner, now);
+        work.extend(self.message(width));
         // Without a screen of its own the transcript may need no row.
         let others = if self.printed.is_some() { 2 } else { 4 };
         let most = height.saturating_sub(others).max(1);
@@ -49,7 +50,8 @@ impl App {
             self.view.wanted(content, width, usize::from(screen)).max(empty)
         });
         let above = work.saturating_add(u16::try_from(live).unwrap_or(screen));
-        let list = if self.popup.is_some() { 9 } else { 0 };
+        let message = u16::try_from(self.message(width).len()).unwrap_or(0);
+        let list = if self.popup.is_some() { 9 + message } else { 0 };
         let help = if self.help.is_some() { u16::try_from(self.help_rows().len() + 3).unwrap_or(screen) } else { 0 };
         above.max(list).saturating_add(below).max(help).clamp(1, screen.max(1))
     }
@@ -87,7 +89,10 @@ impl App {
             buf.set_line(work_area.x, y, line, work_area.width);
         }
         buf.set_string(rule.x, rule.y, "─".repeat(usize::from(rule.width)), self.theme.dim);
-        let mut cursor = self.draw_input(input, Rect { height: rule.y - area.y, ..area }, buf);
+        // A list covers what is above, but not a message, which may be about it.
+        let message = u16::try_from(self.message(area.width).len()).unwrap_or(0).min(work_rows);
+        let above = Rect { height: rule.y - area.y - message, ..area };
+        let mut cursor = self.draw_input(input, above, buf);
         if status {
             self.status(bottom, buf);
         }
@@ -164,10 +169,7 @@ impl App {
                 let text = acp_cli_core::text::reveal(reason);
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 // The end may be cut off, so that what to do has a line of its own.
-                let mut rows = Vec::new();
-                crate::rows::wrap(&Line::raw(text), &[], usize::from(width.saturating_sub(2)), &mut rows);
-                for (n, row) in rows.into_iter().take(4).enumerate() {
-                    let text = row.line.spans.iter().map(|s| s.content.as_ref()).collect();
+                for (n, text) in in_rows(&text, width).into_iter().enumerate() {
                     state(if n == 0 { "✗" } else { " " }, theme.bad, text, "");
                 }
                 state(" ", theme.dim, String::new(), "/reconnect tries again");
@@ -183,6 +185,14 @@ impl App {
             Link::Ready => {}
         }
         lines
+    }
+
+    /// A message that is too long for the last row.
+    fn message(&self, width: u16) -> Vec<Line<'static>> {
+        let toast = self.toast.as_ref().filter(|t| is_long(&t.text, width));
+        let rows = toast.map(|t| in_rows(&t.text, width)).unwrap_or_default();
+        let mark = |n| Span::styled(if n == 0 { "! " } else { "  " }, self.theme.warning);
+        rows.into_iter().enumerate().map(|(n, text)| Line::from(vec![mark(n), Span::raw(text)])).collect()
     }
 
     /// What is going on, between the transcript and the composer.
@@ -290,12 +300,10 @@ impl App {
                 ("Ctrl+C or Ctrl+D again to stop the work and quit".to_owned(), theme.warning)
             }
             _ if self.leaving.is_some() => ("Ctrl+C again to quit".to_owned(), theme.warning),
-            Some(toast) => (toast.text.clone(), theme.accent),
-            None if self.composer.has_stash() => {
-                (format!("draft put away  {}", self.keys().name(Does::Stash)), theme.dim)
-            }
-            None if self.view.all_open() => (format!("all open  {}", self.keys().name(Does::OpenAll)), theme.dim),
-            None => ("? keys".to_owned(), theme.dim),
+            Some(toast) if !is_long(&toast.text, area.width) => (toast.text.clone(), theme.accent),
+            _ if self.composer.has_stash() => (format!("draft put away  {}", self.keys().name(Does::Stash)), theme.dim),
+            _ if self.view.all_open() => (format!("all open  {}", self.keys().name(Does::OpenAll)), theme.dim),
+            _ => ("? keys".to_owned(), theme.dim),
         };
         let mut right = Line::styled(right, style);
         shorten(&mut right, usize::from(area.width).saturating_sub(4));
@@ -344,6 +352,18 @@ impl App {
         let last = if hidden > 0 { "↑ ↓ show the rest, any other key closes this" } else { "Any key closes this" };
         buf.set_stringn(area.x + 2, area.bottom() - 1, last, usize::from(area.width.saturating_sub(2)), self.theme.dim);
     }
+}
+
+/// Whether a text does not fit into the last row beside what is always there.
+fn is_long(text: &str, width: u16) -> bool {
+    Line::raw(text).width() > usize::from(width / 2)
+}
+
+/// The start of a text in rows that leave room for a mark.
+fn in_rows(text: &str, width: u16) -> Vec<String> {
+    let mut rows = Vec::new();
+    crate::rows::wrap(&Line::raw(text), &[], usize::from(width.saturating_sub(2)), &mut rows);
+    rows.iter().take(4).map(|row| row.line.to_string()).collect()
 }
 
 /// A key with what it is for, or only that if there is no key.

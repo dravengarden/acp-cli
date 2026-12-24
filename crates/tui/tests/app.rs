@@ -636,8 +636,8 @@ fn a_session_gets_another_title_and_another_one_is_deleted() {
     delete(&mut b);
     b.press(KeyCode::Down);
     assert_eq!(sent(&b.press(KeyCode::Enter)), Some(&Action::Delete { session: "other".into() }));
-    notice(&mut b, "The session was not deleted: no");
-    assert!(b.sees("was not deleted"));
+    notice(&mut b, "The session was not deleted: another one is a copy of it, and both would be lost");
+    assert!(b.sees("! The session was not deleted") && b.sees("  would be lost") && b.sees("? keys"));
 }
 
 #[test]
