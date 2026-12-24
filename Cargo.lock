@@ -12,6 +12,7 @@ dependencies = [
  "clap",
  "portable-pty",
  "rpassword",
+ "serde_json",
  "tempfile",
  "tokio",
  "vt100",

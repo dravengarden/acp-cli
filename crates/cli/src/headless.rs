@@ -9,7 +9,7 @@ use acp_cli_core::model::{Answer, Field, FieldKind, FieldValue, Link, TextFormat
 use acp_cli_core::state::Client;
 
 /// How long the server may take to answer. It may have to be downloaded first.
-const PATIENCE: Duration = Duration::from_mins(2);
+pub const PATIENCE: Duration = Duration::from_mins(2);
 
 /// Connect until the sessions are listed or it is clear that they will not be. Nothing is created on the server.
 async fn connect(agent: Agent) -> io::Result<(Client, Connection)> {
@@ -33,14 +33,14 @@ async fn listed(client: &mut Client, connection: &mut Connection) -> io::Result<
 }
 
 /// Let the server end properly.
-async fn leave(connection: Connection) {
+pub async fn leave(connection: Connection) {
     let Connection { requests, mut events } = connection;
     drop(requests);
     let ending = async { while events.recv().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_secs(4), ending).await;
 }
 
-fn problem(client: &Client) -> io::Result<()> {
+pub fn problem(client: &Client) -> io::Result<()> {
     match client.link() {
         Link::Failed { reason } | Link::Incompatible { reason } => Err(io::Error::other(reason.clone())),
         Link::NeedsLogin => {

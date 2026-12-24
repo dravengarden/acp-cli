@@ -14,7 +14,8 @@ acp-cli-core = { workspace = true, features = ["demo"] }
 acp-cli-tui = { workspace = true }
 clap = { workspace = true }
 rpassword = { workspace = true }
-tokio = { workspace = true, features = ["process", "rt", "time"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "signal", "time"] }
 
 [dev-dependencies]
 portable-pty = { workspace = true }

@@ -3,7 +3,7 @@
 A terminal client for the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) v2. It remembers the ACP servers you
 have connected to, local or remote, and connects to the one you pick. It is a program and a library.
 
-Status: stage 3. Agents that run as a program on this machine work, and servers behind a WebSocket. See
+Status: stage 4. Agents that run as a program on this machine work, and servers behind a WebSocket. See
 [the design](docs/design.md).
 
 ```bash
@@ -12,6 +12,7 @@ acp-cli servers add codex codex-acp  # save one; a command or an address
 acp-cli servers add far wss://example.com/acp
 acp-cli codex --resume               # choose an earlier session
 acp-cli servers test codex           # say what it offers, without creating anything
+acp-cli run -s codex "fix the tests"  # one prompt without the interface
 acp-cli demo                         # a scripted agent that touches nothing
 ```
 
@@ -19,6 +20,10 @@ A server behind an address asks for its token once. `acp-cli servers login far` 
 the keychain on macOS, and elsewhere in `~/.local/state/acp-cli/credentials.json`, which only you can read. It can also come
 from somewhere else: write `token_env = "NAME"` or `token_command = ["program", "argument"]` into the server's table in
 `~/.config/acp-cli/config.toml`.
+
+`acp-cli run` prints the last message of the agent to the standard output and everything else to the standard error output. It
+refuses what the agent asks permission for, unless `--allow` is given. `--json` prints every event instead, `--set model=fast`
+changes a setting first, and `--resume <session>` goes on with an earlier session. It fails if the turn does.
 
 In a session, `/resume`, `/new`, `/login`, `/reconnect` and `/servers` change what you are connected to, and `?` shows the keys.
 The agent must speak version 2 of the protocol. `codex-acp` 2.17 and `claude-agent-acp` 0.119 do; Grok Build 1.0.3 and Gemini

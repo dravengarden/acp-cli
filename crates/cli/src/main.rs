@@ -2,8 +2,9 @@
 
 mod headless;
 mod login;
+mod run;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -59,6 +60,29 @@ enum Command {
         #[command(subcommand)]
         command: SessionsCommand,
     },
+    /// Send one prompt and print the answer. What happens meanwhile goes to the standard error output
+    Run {
+        /// The saved server. The default one if it is missing
+        #[arg(short, long)]
+        server: Option<String>,
+        /// Go on with an earlier session
+        #[arg(long, value_name = "SESSION")]
+        resume: Option<String>,
+        /// Change a setting first, such as `model=fast`
+        #[arg(long = "set", value_name = "SETTING=VALUE", value_parser = setting)]
+        settings: Vec<(String, String)>,
+        /// Allow what the agent asks permission for. Without this it is refused
+        #[arg(long)]
+        allow: bool,
+        /// Print every event as a line of JSON instead of the answer
+        #[arg(long)]
+        json: bool,
+        /// Write everything that is exchanged with the server to a file
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+        /// Read from a pipe if it is missing or `-`
+        prompt: Option<String>,
+    },
     /// Try the interface with a scripted agent that touches nothing
     Demo {
         /// Entries of history to start with
@@ -108,7 +132,7 @@ enum SessionsCommand {
 
 fn main() -> ExitCode {
     match start(Arguments::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("acp-cli: {}", acp_cli_core::text::clean(&e.to_string()));
             ExitCode::FAILURE
@@ -116,9 +140,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn start(arguments: Arguments) -> io::Result<()> {
+fn start(arguments: Arguments) -> io::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let Arguments { open, command } = arguments;
+    let mut code = ExitCode::SUCCESS;
     let result = match command {
         None => runtime.block_on(interactive(open)),
         Some(Command::Demo { history, pace }) => runtime.block_on(async {
@@ -131,16 +156,45 @@ fn start(arguments: Arguments) -> io::Result<()> {
         }),
         Some(Command::Servers { command }) => servers(command, &runtime),
         Some(Command::Sessions { command: SessionsCommand::List { server } }) => {
-            let store = Store::of_user()?;
-            let catalog = store.load()?;
-            let name = server.or(catalog.default.clone()).ok_or_else(|| io::Error::other("name a server with -s"))?;
-            let agent = agent(&store, find(&catalog, &name)?, Start::Choose, None)?;
-            runtime.block_on(headless::sessions(agent))
+            runtime.block_on(headless::sessions(named(server, Start::Choose, None)?))
+        }
+        Some(Command::Run { server, resume, settings, allow, json, log, prompt }) => {
+            let start = resume.map_or(Start::New, |id| Start::Find(SessionId(id)));
+            let agent = named(server, start, log)?;
+            let job = run::Job { prompt: written(prompt)?, settings, allow, json };
+            runtime.block_on(run::run(agent, &job)).map(|c| code = c)
         }
     };
     // A program that does not end must not keep us.
     runtime.shutdown_background();
-    result
+    result.map(|()| code)
+}
+
+fn setting(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or("write it as `setting=value`")?;
+    Ok((name.trim().to_owned(), value.trim().to_owned()))
+}
+
+/// The prompt of the command line, or from a pipe.
+fn written(prompt: Option<String>) -> io::Result<String> {
+    let text = match prompt.filter(|p| p != "-") {
+        Some(prompt) => prompt,
+        None if io::stdin().is_terminal() => String::new(),
+        None => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text)?;
+            text
+        }
+    };
+    if text.trim().is_empty() { Err(io::Error::other("write a prompt, or send one through a pipe")) } else { Ok(text) }
+}
+
+/// The server with this name, or the default one.
+fn named(server: Option<String>, start: Start, log: Option<PathBuf>) -> io::Result<Agent> {
+    let store = Store::of_user()?;
+    let catalog = store.load()?;
+    let name = server.or(catalog.default.clone()).ok_or_else(|| io::Error::other("name a server with -s"))?;
+    agent(&store, find(&catalog, &name)?, start, log)
 }
 
 fn console(theme: Option<Mode>) -> io::Result<Console> {

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use crate::support::{Terminal, agent, command};
 
 /// A home with the agent saved as `test`.
-fn home(options: &[&str]) -> TempDir {
+pub fn home(options: &[&str]) -> TempDir {
     let home = tempfile::tempdir().unwrap();
     let agent = agent();
     let mut arguments = vec!["servers", "add", "test", agent.to_str().unwrap()];

@@ -102,3 +102,13 @@ fn a_token_can_be_managed_without_the_interface() {
     let (text, done) = log_in(home, "good-token");
     assert!(!done && text.contains("token_command"), "{text}");
 }
+
+#[test]
+fn a_script_gets_its_answer_through_a_lost_connection() {
+    let (_server, home) = server();
+    assert!(log_in(home.path(), "good-token").1);
+    for prompt in ["lose before", "lose after"] {
+        let (text, done) = command(home.path(), &["run", "-s", "far", prompt]);
+        assert!(done && text.trim() == format!("You said **{prompt}**."), "{text}");
+    }
+}
