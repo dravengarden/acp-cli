@@ -37,6 +37,8 @@ pub struct Viewer {
     typing: bool,
     hits: Vec<Hit>,
     hit: usize,
+    /// Show the first match of the entry when it is rendered, or the last one.
+    arrive: Option<bool>,
 }
 
 /// What a key led to.
@@ -61,6 +63,7 @@ impl Viewer {
             typing: false,
             hits: Vec::new(),
             hit: 0,
+            arrive: None,
         }
     }
 
@@ -104,14 +107,8 @@ impl Viewer {
             KeyCode::Home | KeyCode::Char('g') => self.top = 0,
             KeyCode::End | KeyCode::Char('G') => self.top = usize::MAX,
             KeyCode::Char('/') => (self.typing, self.query) = (true, String::new()),
-            KeyCode::Char('n') if !self.hits.is_empty() => {
-                self.hit = (self.hit + 1) % self.hits.len();
-                self.show_hit();
-            }
-            KeyCode::Char('N') if !self.hits.is_empty() => {
-                self.hit = (self.hit + self.hits.len() - 1) % self.hits.len();
-                self.show_hit();
-            }
+            KeyCode::Char('n') if !self.query.is_empty() => self.next_hit(content, true),
+            KeyCode::Char('N') if !self.query.is_empty() => self.next_hit(content, false),
             KeyCode::Left | KeyCode::Char('h' | '[') => self.go(self.at.checked_sub(1)),
             KeyCode::Right | KeyCode::Char('l' | ']') => {
                 self.go(Some(self.at + 1).filter(|at| *at < content.transcript.len()));
@@ -140,6 +137,27 @@ impl Viewer {
     fn search(&mut self) {
         self.hits = if self.query.is_empty() { Vec::new() } else { find(&self.rendered.rows, &self.query) };
         self.hit = self.hits.iter().position(|h| h[0].0 >= self.top).unwrap_or(0);
+    }
+
+    /// Go to the next match, which may be in another entry.
+    fn next_hit(&mut self, content: Content, down: bool) {
+        let next = if down { Some(self.hit + 1) } else { self.hit.checked_sub(1) };
+        if let Some(next) = next.filter(|n| *n < self.hits.len()) {
+            self.hit = next;
+            return self.show_hit();
+        }
+        let (count, at) = (content.transcript.len(), self.at);
+        let query = self.query.to_lowercase();
+        let step = |n: usize| if down { (at + n) % count } else { (at + count - n) % count };
+        // Every entry once, and at last this one again.
+        let found = (1..=count).map(step).find(|at| {
+            let item = content.transcript.get(*at);
+            item.is_some_and(|item| text(&item).to_lowercase().contains(&query))
+        });
+        if let Some(at) = found {
+            self.go(Some(at));
+            self.arrive = Some(down);
+        }
     }
 
     fn show_hit(&mut self) {
@@ -176,6 +194,10 @@ impl Viewer {
         self.search();
         if same {
             self.hit = hit.min(self.hits.len().saturating_sub(1));
+        }
+        if let Some(first) = self.arrive.take() {
+            self.hit = if first { 0 } else { self.hits.len().saturating_sub(1) };
+            self.show_hit();
         }
     }
 
@@ -226,7 +248,7 @@ impl Viewer {
         let mut parts = vec![format!("{end}/{}", self.rendered.rows.len())];
         match self.hits.len() {
             0 if self.query.is_empty() => parts.push("/ search".into()),
-            0 => parts.push(format!("nothing found for {}", self.query)),
+            0 => parts.push(format!("no {} here, n N in other entries", self.query)),
             all => parts.push(format!("{} of {all} matches, n N", self.hit + 1)),
         }
         parts.push("← → other entries · y copy · Esc back".into());

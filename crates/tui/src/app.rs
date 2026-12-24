@@ -27,6 +27,8 @@ const TICK: Duration = Duration::from_millis(100);
 const TOAST: Duration = Duration::from_secs(3);
 /// How long the user has to press the key that quits again.
 const LEAVING: Duration = Duration::from_secs(2);
+/// Two presses of a key within this time are one.
+const TWICE: Duration = Duration::from_millis(800);
 /// Lines per step of the mouse wheel.
 const WHEEL: isize = 3;
 
@@ -122,6 +124,8 @@ pub struct App {
     toast: Option<Toast>,
     /// Ctrl+C or Ctrl+D was pressed and would quit now.
     leaving: Option<Instant>,
+    /// Esc was pressed when it had nothing to do.
+    escaped: Option<Instant>,
     focused: bool,
     working_since: Option<Instant>,
     started: Instant,
@@ -173,6 +177,7 @@ impl App {
             printed: None,
             toast: None,
             leaving: None,
+            escaped: None,
             focused: true,
             working_since: None,
             started: now,
@@ -429,6 +434,12 @@ impl App {
                     self.unwatch();
                 } else if let Some(request) = self.client.cancel() {
                     effects.push(Effect::Send(request));
+                } else if self.composer.is_empty() && self.can_rewind() {
+                    if self.escaped.take().is_some_and(|at| now.saturating_duration_since(at) < TWICE) {
+                        self.open_rewinds(now);
+                    } else {
+                        self.escaped = Some(now);
+                    }
                 }
                 return false;
             }

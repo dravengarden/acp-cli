@@ -94,11 +94,7 @@ impl App {
             (failed, "reconnect", "Try again to connect"),
             (can.rename && session.is_some(), "rename", "Change the title of the session"),
             (can.fork && session.is_some(), "fork", "Go on with a copy of the session"),
-            (
-                session.is_some_and(|s| s.checkpoints.iter().any(|c| c.rewind)),
-                "rewind",
-                "Go back to an earlier message",
-            ),
+            (self.can_rewind(), "rewind", "Go back to an earlier message"),
             (!self.client.children().is_empty(), "agents", "Look at what a subagent does"),
             (session.is_some_and(|s| !s.transcript.is_empty()), "view", "Show an entry on the whole screen"),
             (self.client.log_in().is_some(), "login", "Log in, or as someone else"),
@@ -214,7 +210,12 @@ impl App {
         }
     }
 
-    fn open_rewinds(&mut self, now: Instant) {
+    /// Whether the session has a place to go back to.
+    pub(super) fn can_rewind(&self) -> bool {
+        self.client.session().is_some_and(|s| s.checkpoints.iter().any(|c| c.rewind))
+    }
+
+    pub(super) fn open_rewinds(&mut self, now: Instant) {
         let Some(session) = self.client.session() else { return };
         if session.is_busy() {
             return self.toast("Stop the work first", now);

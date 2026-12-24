@@ -651,6 +651,11 @@ fn going_back_brings_the_message_back() {
         b.server(Server::TextReplaced { id: id.into(), role: Role::User, text: text.into() });
         b.text(&format!("a{id}"), Role::Assistant, "answer");
     }
+    b.press(KeyCode::Esc);
+    assert!(!b.sees("Go back to before"));
+    b.press(KeyCode::Esc);
+    assert!(b.sees("Go back to before"));
+    b.press(KeyCode::Esc);
     b.write("/rewind");
     b.press(KeyCode::Enter);
     assert!(b.sees("Go back to before") && b.sees("› second"));
@@ -736,8 +741,12 @@ fn an_entry_can_be_read_and_searched_as_a_whole() {
     assert!(b.sees("out 299") && b.sees("1 of 11 matches"));
     b.press(KeyCode::Char('N'));
     assert!(b.sees("out 2999") && b.sees("11 of 11"));
-    b.press(KeyCode::Home);
-    b.press(KeyCode::Left);
+    b.press(KeyCode::Char('/'));
+    b.write("bEf");
+    b.press(KeyCode::Enter);
+    assert!(b.sees("no bEf here"));
+    b.press(KeyCode::Char('n'));
+    assert!(b.sees("1 of 2") && b.sees("1 of 1 matches"));
     assert!(b.sees("1 of 2") && b.sees("before"));
     assert_eq!(b.press(KeyCode::Char('y')).last(), Some(&Effect::Copy("before".into())));
     b.press(KeyCode::Esc);

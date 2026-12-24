@@ -313,6 +313,7 @@ impl App {
         let mut rows = vec![
             row("Enter", "Send. While the agent works, the server holds the prompt until it can take it"),
             row("Esc, Ctrl+C", "Stop the work. Ctrl+C clears the draft first"),
+            row("Esc twice", "Go back to an earlier message, if the server can"),
             row("/  @", "Commands, files"),
         ];
         rows.extend(self.keys().help());

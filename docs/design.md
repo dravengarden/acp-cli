@@ -172,7 +172,9 @@ acp-cli servers list|add|test|remove|default
 acp-cli servers login|logout skymote    # the token is typed unseen, or comes from a pipe
 acp-cli sessions list -s skymote
 acp-cli skymote --log wire.txt          # write down what is exchanged, readable only by the user
-acp-cli run -s skymote "fix the tests"  # stage 4: headless; --json prints NDJSON
+acp-cli sessions rename|delete <session>
+acp-cli run -s skymote "fix the tests"  # one prompt; --json prints NDJSON
+acp-cli --inline                        # stay in the usual screen of the terminal
 ```
 
 Headless runs refuse permission requests by default. A flag can allow them.
@@ -202,11 +204,40 @@ Performance gates, measured with 10,000 transcript items and one session streami
 - a byte limit for the transcript in memory; older content is written to a temporary private file and read when needed. The
   gate includes large tool output and repeated replay.
 
-`just bench` checks them. On Hawk under load: 10,000 entries open in 20 to 40 ms, key to screen is 1 to 3 ms at p95 while an answer
-streams, an idle session draws nothing, and memory stays at 20 MiB. The same measurement for Codex and Grok Build is open.
+`just bench` checks them. On Hawk under load: 10,000 entries open in 20 to 40 ms, key to screen is 1 to 3 ms at p95 while an
+answer streams, an idle session draws nothing, and memory stays at 20 MiB.
 
-Not there yet: `--inline`, image paste, Vim keys, remappable keys, the full-screen viewer, colors in command output, a history
-of prompts that outlives the process, and clickable links (a click copies the address).
+### 5.1 Compared with Codex and Grok Build
+
+Checked on Hawk with `codex-cli` 0.178.0 and `grok` 1.0.3, in the same PTY harness. Neither had a login. Both answered from a
+scripted model on this machine, one small piece every 5 ms; `acp-cli` streamed its demo at the same pace. 200 keys per run,
+three runs, the range of the results:
+
+| | `acp-cli` | `acp-cli --inline` | Codex | Grok Build |
+| --- | --- | --- | --- | --- |
+| Start until it can be used | 21 to 23 ms | 21 to 22 ms | 309 to 318 ms | 68 to 78 ms |
+| Key to screen while text streams, median | 0.5 to 0.7 ms | 0.5 to 0.6 ms | 2.4 to 2.7 ms | 3.9 to 4.3 ms |
+| The same, p95 | 0.8 to 2.3 ms | 0.9 to 2.2 ms | 12.3 to 12.7 ms | 4.5 to 6.6 ms |
+
+The start is not quite the same thing: the demo needs no agent, Codex starts a server in the process, and Grok Build shows its
+welcome screen. The texts differed, too, so this shows the size of the difference and not more. The gate asks for the same
+recording; no recording can be played in all three.
+
+What the others can do is from their own help and documentation. Only their start, their help and one streamed answer were
+seen running.
+
+| Area | How `acp-cli` compares |
+| --- | --- |
+| Screen | All three have a full screen and a mode that keeps the scrollback. Ours prints an entry when it is finished; a new size prints the last screen again |
+| Composer | On par: history over sessions, editor, paste marks, images, `@`, `/`, stash, Vim. Neither shell commands with `!` nor voice: the shell would not be that of the server |
+| Turns | The server holds prompts, so they cannot be changed or sorted here, unlike in Grok Build. ACP has no way to steer |
+| Tools | On par: live and colored output, diffs, a viewer. Its search goes on through all entries |
+| Decisions | On par |
+| Sessions | On par where the server can: list, search, rename, delete, copy, go back, also with Esc twice. Archives are not in ACP |
+| Settings | On par for what the server offers, but only the mode has a key of its own |
+| Subagents | Their state, their questions, and a view of each. They cannot be stopped one by one |
+| Terminal | On par, and the terminal can open links. Only dark, light and no color, while Grok Build has more themes |
+| Help | Keys can be changed as in Codex; Grok Build cannot do that. The list of commands is the palette |
 
 Features that belong to one vendor's service (voice, pets, marketplace, billing) are out. So are things only an agent can do,
 unless it offers them through ACP.
@@ -310,6 +341,9 @@ with a real model.
 Stage 3 was checked with a real Skymote in `wrangler dev`, with the scripted model of its tests, through a network that is cut on
 purpose: 70 turns, one connection lost before a prompt arrived and one after, a second client that reads the history, one
 that reads more than a megabyte, and a prompt after both objects slept. `just try-skymote <checkout>` repeats this. The keychain of macOS is only compiled, not tried.
+
+Stage 4 was checked with the agent of the tests, in a PTY, and against the other two as section 5.1 says. Images, copies and
+going back were not tried with a real agent, because none was logged in. The clipboard of macOS is only compiled.
 
 ## 10. What was proved first
 
