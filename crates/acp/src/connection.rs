@@ -890,16 +890,7 @@ impl Driver<'_> {
                 }
                 None => Ok(()),
             },
-            Incoming::Renamed(id, Ok(response)) => {
-                if self.root.as_ref() == Some(&id) {
-                    if let Some(open) = &mut self.course.open {
-                        // It is opened with this title again after a lost connection.
-                        open.title = Some(response.title.clone());
-                    }
-                    self.tell(Some(id), Event::Title { title: Some(response.title) }).await?;
-                }
-                self.changed("", None).await
-            }
+            Incoming::Renamed(id, Ok(response)) => self.renamed(id, response.title).await,
             Incoming::Renamed(_, Err(e)) => self.changed("The title stays", Some(e)).await,
             Incoming::Deleted(result) => self.changed("The session was not deleted", result.err()).await,
             Incoming::Forked(Ok(response)) => {
@@ -915,6 +906,17 @@ impl Driver<'_> {
                 self.tell(self.root.clone(), notice).await
             }
         }
+    }
+
+    async fn renamed(&mut self, id: SessionId, title: String) -> Step {
+        if self.root.as_ref() == Some(&id) {
+            if let Some(open) = &mut self.course.open {
+                // It is opened with this title again after a lost connection.
+                open.title = Some(title.clone());
+            }
+            self.tell(Some(id), Event::Title { title: Some(title) }).await?;
+        }
+        self.changed("", None).await
     }
 
     /// Something about the list of sessions was changed, or was not.

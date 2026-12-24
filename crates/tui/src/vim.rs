@@ -212,9 +212,9 @@ impl Vim {
             c => {
                 if let Some(motion) = motion(text, at, c, times, count > 0) {
                     if motion.to > at {
-                        forward(editor, motion.to)
+                        forward(editor, motion.to);
                     } else {
-                        editor.set_cursor(motion.to)
+                        editor.set_cursor(motion.to);
                     }
                     self.stay(editor);
                 }
