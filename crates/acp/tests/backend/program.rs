@@ -1,111 +1,17 @@
 //! The backend with an agent in a process of its own.
 
-use std::path::Path;
-use std::time::Duration;
-
-use acp_cli_acp::{Agent, Start};
-use acp_cli_core::backend::{Backend, Connection};
-use acp_cli_core::event::{Envelope, Event, Request};
+use acp_cli_acp::{Agent, Place, Start};
+use acp_cli_core::backend::Backend;
 use acp_cli_core::model::{
     Activity, Answer, FieldKind, FieldValue, Item, Link, SessionEntry, Stop, ToolCall, ToolContent, ToolKind,
     ToolStatus,
 };
 use acp_cli_core::state::{Client, Delivery, Session};
-use tempfile::TempDir;
 
-struct Bench {
-    client: Client,
-    connection: Connection,
-    /// What the backend asked to run in the terminal.
-    run: Option<Vec<String>>,
-}
-
-impl Bench {
-    fn start(cwd: &Path, start: Start, options: &[&str]) -> Self {
-        let mut command = vec![env!("CARGO_BIN_EXE_scripted-agent").to_owned()];
-        command.extend(options.iter().map(|o| (*o).to_owned()));
-        // The agent keeps its files in its working directory.
-        let command = ["env", "-C", cwd.to_str().unwrap()].map(String::from).into_iter().chain(command).collect();
-        let agent = Agent { name: "scripted".into(), command, cwd: cwd.into(), start, log: None };
-        Self { client: Client::default(), connection: agent.connect(), run: None }
-    }
-
-    async fn step(&mut self) {
-        let envelope: Envelope = self.connection.events.recv().await.expect("the backend goes on");
-        if let Event::Run { command, .. } = &envelope.event {
-            self.run = Some(command.clone());
-        }
-        self.client.apply(envelope);
-    }
-
-    async fn until(&mut self, what: &str, wanted: impl Fn(&Client) -> bool) {
-        let all = async {
-            while !wanted(&self.client) {
-                self.step().await;
-            }
-        };
-        let in_time = tokio::time::timeout(Duration::from_secs(20), all).await;
-        assert!(in_time.is_ok(), "waited for {what}: {:#?}", self.client);
-    }
-
-    async fn ready(&mut self) {
-        self.until("a session", |c| c.is_ready() && matches!(session(c).activity, Activity::Idle { .. })).await;
-    }
-
-    async fn send(&self, request: Option<Request>) {
-        self.connection.requests.send(request.expect("it is possible now")).await.unwrap();
-    }
-
-    async fn prompt(&mut self, text: &str) {
-        let request = self.client.prompt(text);
-        self.send(request).await;
-    }
-
-    /// Prompt and wait for the end of the turn.
-    async fn turn(&mut self, text: &str) {
-        self.prompt(text).await;
-        self.until("the end", |c| c.outbox().is_empty() && stopped(c).is_some()).await;
-    }
-
-    async fn answer(&mut self, answer: Answer) {
-        self.until("a question", |c| c.question().is_some()).await;
-        let id = self.client.question().unwrap().1.id.clone();
-        let request = self.client.answer(&id, answer);
-        self.send(request).await;
-    }
-}
-
-fn session(c: &Client) -> &Session {
-    c.session().expect("a session is open")
-}
-
-fn stopped(c: &Client) -> Option<&Stop> {
-    match &session(c).activity {
-        Activity::Idle { stop } => stop.as_ref(),
-        _ => None,
-    }
-}
-
-fn items(s: &Session) -> Vec<Item> {
-    (0..s.transcript.len()).map(|n| s.transcript.get(n).unwrap().into_owned()).collect()
-}
-
-fn texts(s: &Session) -> Vec<String> {
-    let text = |i| match i {
-        Item::User { text } => format!("user: {text}"),
-        Item::Thought { text } => format!("thought: {text}"),
-        Item::Assistant { text } | Item::Notice { text, .. } => text,
-        Item::Tool(call) => format!("tool: {}", call.title),
-    };
-    items(s).into_iter().map(text).collect()
-}
+use crate::support::{Bench, home, items, session, stopped, texts};
 
 fn calls(s: &Session) -> Vec<ToolCall> {
     items(s).into_iter().filter_map(|i| if let Item::Tool(call) = i { Some(call) } else { None }).collect()
-}
-
-fn home() -> TempDir {
-    tempfile::tempdir().unwrap()
 }
 
 #[tokio::test]
@@ -361,7 +267,7 @@ async fn a_failure_to_start_is_explained() {
     b.until("the failure", |c| matches!(c.link(), Link::Failed { reason } if reason.contains("ended"))).await;
     let agent = Agent {
         name: "none".into(),
-        command: vec!["/no/such/program".into()],
+        place: Place::Program(vec!["/no/such/program".into()]),
         cwd: home.path().into(),
         start: Start::New,
         log: None,

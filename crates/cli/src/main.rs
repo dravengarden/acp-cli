@@ -1,13 +1,14 @@
 //! `acp-cli`: a terminal client for the Agent Client Protocol.
 
 mod headless;
+mod login;
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use acp_cli_acp::{Agent, Start};
+use acp_cli_acp::{Agent, Place, Remote, Start};
 use acp_cli_core::backend::Backend;
 use acp_cli_core::demo::Demo;
 use acp_cli_core::model::SessionId;
@@ -82,6 +83,10 @@ enum ServersCommand {
     },
     /// Connect to one and say what it offers
     Test { name: String },
+    /// Store the token for a server behind an address. It is asked for, or read from a pipe
+    Login { name: String },
+    /// Forget the token for a server. It stays valid
+    Logout { name: String },
     /// Forget one. Its sessions are not touched
     Remove { name: String },
     /// Connect to this one if no other is named
@@ -126,9 +131,10 @@ fn start(arguments: Arguments) -> io::Result<()> {
         }),
         Some(Command::Servers { command }) => servers(command, &runtime),
         Some(Command::Sessions { command: SessionsCommand::List { server } }) => {
-            let catalog = Store::of_user()?.load()?;
+            let store = Store::of_user()?;
+            let catalog = store.load()?;
             let name = server.or(catalog.default.clone()).ok_or_else(|| io::Error::other("name a server with -s"))?;
-            let agent = agent(find(&catalog, &name)?, Start::Choose, None)?;
+            let agent = agent(&store, find(&catalog, &name)?, Start::Choose, None)?;
             runtime.block_on(headless::sessions(agent))
         }
     };
@@ -170,7 +176,7 @@ async fn interactive(open: Open) -> io::Result<()> {
                 Err(e) => break Err(e),
             },
         };
-        let agent = match agent(&server, start.clone(), open.log.clone()) {
+        let agent = match agent(&store, &server, start.clone(), open.log.clone()) {
             Ok(agent) => agent,
             Err(e) => {
                 message = Some(e.to_string());
@@ -181,7 +187,8 @@ async fn interactive(open: Open) -> io::Result<()> {
         start = Start::New;
         // These are hints for the list, not worth stopping for.
         let _ = store.note(&server.name, |n| n.used = Some(now()));
-        let settings = Settings { files: Some(agent.cwd.clone()), servers: true };
+        let is_local = matches!(agent.place, Place::Program(_));
+        let settings = Settings { files: is_local.then(|| agent.cwd.clone()), servers: true };
         match console.run(agent.connect(), settings).await {
             Ok(outcome) => {
                 let _ =
@@ -206,15 +213,16 @@ fn find<'a>(catalog: &'a Catalog, name: &str) -> io::Result<&'a Server> {
     })
 }
 
-fn agent(server: &Server, start: Start, log: Option<PathBuf>) -> io::Result<Agent> {
-    match &server.target {
-        Target::Command(command) => {
-            Ok(Agent { name: server.name.clone(), command: command.clone(), cwd: std::env::current_dir()?, start, log })
+fn agent(store: &Store, server: &Server, start: Start, log: Option<PathBuf>) -> io::Result<Agent> {
+    let (place, cwd) = match &server.target {
+        Target::Command(command) => (Place::Program(command.clone()), std::env::current_dir()?),
+        Target::Url(address) => {
+            let credentials = login::saved(store, &server.name, address)?;
+            // A directory of this machine means nothing there.
+            (Place::Remote(Remote::new(address.clone(), credentials)), PathBuf::from("/"))
         }
-        Target::Url(_) => {
-            Err(io::Error::other(format!("{} is a remote server, and those cannot be reached yet", server.name)))
-        }
-    }
+    };
+    Ok(Agent { name: server.name.clone(), place, cwd, start, log })
 }
 
 /// Agents of this machine that speak the protocol. Only looked for, not started.
@@ -265,8 +273,23 @@ fn servers(command: ServersCommand, runtime: &tokio::runtime::Runtime) -> io::Re
         }
         ServersCommand::Test { name } => {
             let catalog = store.load()?;
-            let agent = agent(find(&catalog, &name)?, Start::Choose, None)?;
+            let agent = agent(&store, find(&catalog, &name)?, Start::Choose, None)?;
             runtime.block_on(headless::test(agent))
+        }
+        ServersCommand::Login { name } => {
+            let catalog = store.load()?;
+            let server = find(&catalog, &name)?;
+            let Target::Url(address) = &server.target else {
+                return Err(io::Error::other(format!("{name} is a program. Connect to it and use /login")));
+            };
+            let place = Place::Remote(Remote::new(address.clone(), login::fresh(&store, &name, address)?));
+            let agent = Agent { place, ..agent(&store, server, Start::Choose, None)? };
+            runtime.block_on(headless::log_in(agent))
+        }
+        ServersCommand::Logout { name } => {
+            find(&store.load()?, &name)?;
+            println!("{}", if store.log_out(&name)? { "The token is forgotten" } else { "There was no token" });
+            Ok(())
         }
         ServersCommand::Remove { name } => store.remove(&name),
         ServersCommand::Default { name } => store.set_default(name.as_deref()),

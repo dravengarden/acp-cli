@@ -12,11 +12,15 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
+
+use crate::credentials::{Secret, Vault, origin};
 
 const CONFIG: &str = "config.toml";
 const NOTES: &str = "servers.json";
 const LOCK: &str = ".lock";
+const TOKEN_ENV: &str = "token_env";
+const TOKEN_COMMAND: &str = "token_command";
 
 /// Words of the command line, which a server cannot have as its name.
 const RESERVED: &[&str] = &["demo", "help", "run", "servers", "sessions"];
@@ -42,7 +46,7 @@ impl Target {
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         if text.contains("://") && !text.contains(char::is_whitespace) {
-            return Ok(Self::Url(text.to_owned()));
+            return origin(text).map(|_| Self::Url(text.to_owned()));
         }
         let words = split(text).ok_or("A quote is not closed")?;
         if words.is_empty() { Err("Write the command that starts the agent".into()) } else { Ok(Self::Command(words)) }
@@ -90,6 +94,17 @@ fn split(text: &str) -> Option<Vec<String>> {
     }
     words.extend(word);
     quote.is_none().then_some(words)
+}
+
+/// Where the token of a server comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    /// The user logged in with it, or did not yet.
+    Saved(Option<Secret>),
+    /// `token_env` in the configuration: a variable of the environment.
+    Variable { name: String, value: Option<Secret> },
+    /// `token_command` in the configuration: a program that prints it.
+    Command(Vec<String>),
 }
 
 /// What the program noted about a server. Only hints: a connection shows what is true.
@@ -194,12 +209,18 @@ impl Store {
                 None => Item::Table(Table::new()),
             };
             let fields = entry.as_table_like_mut().ok_or_else(|| self.wrong("a server is not a table"))?;
+            let before = origin_of(fields);
             fields.remove("command");
             fields.remove("url");
             match &server.target {
                 Target::Command(words) => fields.insert("command", value(words.iter().collect::<Array>())),
                 Target::Url(url) => fields.insert("url", value(url)),
             };
+            // A token goes only where the user meant it to go.
+            if before != origin_of(fields) {
+                fields.remove(TOKEN_ENV);
+                fields.remove(TOKEN_COMMAND);
+            }
             servers.insert(&server.name, entry);
             if let Some(default) = document.get_mut("default_server")
                 && default.as_str().is_some_and(|d| Some(d) == old)
@@ -209,11 +230,14 @@ impl Store {
             Ok(())
         })?;
         match old {
-            Some(old) if old != server.name => self.change_notes(|all| {
-                if let Some(notes) = all.remove(old) {
-                    all.insert(server.name.clone(), notes);
-                }
-            }),
+            Some(old) if old != server.name => {
+                self.vault().rename(old, &server.name)?;
+                self.change_notes(|all| {
+                    if let Some(notes) = all.remove(old) {
+                        all.insert(server.name.clone(), notes);
+                    }
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -230,7 +254,51 @@ impl Store {
             }
             Ok(())
         })?;
+        // Only now, so that a login at the same time either sees that the server is gone or is removed here.
+        self.vault().remove(name)?;
         self.change_notes(|all| drop(all.remove(name)))
+    }
+
+    /// The token of a server, or how to get it.
+    ///
+    /// # Errors
+    /// If a file cannot be read, or the server is gone or has another origin by now.
+    pub fn token(&self, name: &str, origin: &str) -> io::Result<Token> {
+        let document = self.read_config()?;
+        let fields = same_server(&document, name, origin)?;
+        match (fields.get(TOKEN_ENV), fields.get(TOKEN_COMMAND)) {
+            (None, None) => self.vault().get(name, origin).map(Token::Saved),
+            (Some(variable), None) => {
+                let name = variable.as_str().ok_or_else(|| self.wrong(&format!("`{TOKEN_ENV}` is not a text")))?;
+                let value = std::env::var(name).ok().map(|v| Secret::new(&v)).transpose();
+                let value = value.map_err(|e| io::Error::other(format!("${name}: {e}")))?;
+                Ok(Token::Variable { name: name.to_owned(), value })
+            }
+            (None, Some(command)) => words(command)
+                .map(Token::Command)
+                .ok_or_else(|| self.wrong(&format!("`{TOKEN_COMMAND}` is not a list of texts"))),
+            _ => Err(self.wrong(&format!("the server `{name}` has both `{TOKEN_ENV}` and `{TOKEN_COMMAND}`"))),
+        }
+    }
+
+    /// Keep a token that the user logged in with.
+    ///
+    /// # Errors
+    /// If it cannot be stored, or the server was removed or changed since.
+    pub fn log_in(&self, name: &str, origin: &str, token: &Secret) -> io::Result<()> {
+        self.vault().put(name, origin, token, || same_server(&self.read_config()?, name, origin).map(drop))
+    }
+
+    /// Forget the token. Returns whether there was one.
+    ///
+    /// # Errors
+    /// If the file cannot be changed.
+    pub fn log_out(&self, name: &str) -> io::Result<bool> {
+        self.vault().remove(name)
+    }
+
+    fn vault(&self) -> Vault {
+        Vault::new(self.state.clone())
     }
 
     /// # Errors
@@ -269,17 +337,17 @@ impl Store {
     }
 
     fn change_config(&self, change: impl FnOnce(&mut DocumentMut) -> io::Result<()>) -> io::Result<()> {
-        let _lock = lock(&self.config)?;
+        let _lock = lock(&self.config, LOCK)?;
         let mut document = self.read_config()?;
         change(&mut document)?;
-        replace(&self.config_file(), &document.to_string())
+        replace(&self.config_file(), &document.to_string(), false)
     }
 
     fn change_notes(&self, change: impl FnOnce(&mut BTreeMap<String, Notes>)) -> io::Result<()> {
-        let _lock = lock(&self.state)?;
+        let _lock = lock(&self.state, LOCK)?;
         let mut notes = self.read_notes()?;
         change(&mut notes);
-        replace(&self.state.join(NOTES), &serde_json::to_string_pretty(&notes)?)
+        replace(&self.state.join(NOTES), &serde_json::to_string_pretty(&notes)?, false)
     }
 }
 
@@ -289,13 +357,29 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The entry of a server, if its token still goes to the same place.
+fn same_server<'a>(document: &'a DocumentMut, name: &str, origin: &str) -> io::Result<&'a dyn TableLike> {
+    let servers = document.get("servers").and_then(Item::as_table_like);
+    let fields = servers.and_then(|s| s.get(name)).and_then(Item::as_table_like);
+    fields
+        .filter(|f| origin_of(*f).as_deref() == Some(origin))
+        .ok_or_else(|| io::Error::other(format!("the server `{name}` was changed or removed meanwhile")))
+}
+
+/// Where the token of this entry would go.
+fn origin_of(fields: &dyn TableLike) -> Option<String> {
+    origin(fields.get("url")?.as_str()?).ok()
+}
+
+fn words(item: &Item) -> Option<Vec<String>> {
+    let words = item.as_array()?.iter().map(|w| w.as_str().map(str::to_owned));
+    words.collect::<Option<Vec<_>>>().filter(|w| !w.is_empty())
+}
+
 fn target(item: &Item) -> Option<Target> {
     let table = item.as_table_like()?;
     match (table.get("command"), table.get("url")) {
-        (Some(command), None) => {
-            let words = command.as_array()?.iter().map(|w| w.as_str().map(str::to_owned));
-            words.collect::<Option<Vec<_>>>().filter(|w| !w.is_empty()).map(Target::Command)
-        }
+        (Some(command), None) => words(command).map(Target::Command),
         (None, Some(url)) => url.as_str().map(|u| Target::Url(u.to_owned())),
         _ => None,
     }
@@ -312,7 +396,7 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn read(path: &Path) -> io::Result<String> {
+pub(crate) fn read(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         other => other.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
@@ -320,9 +404,9 @@ fn read(path: &Path) -> io::Result<String> {
 }
 
 /// Held until it is dropped. The lock is on a file of its own, because the others are replaced.
-fn lock(directory: &Path) -> io::Result<File> {
+pub(crate) fn lock(directory: &Path, name: &str) -> io::Result<File> {
     create_private(directory)?;
-    let file = File::options().create(true).truncate(false).write(true).open(directory.join(LOCK))?;
+    let file = File::options().create(true).truncate(false).write(true).open(directory.join(name))?;
     file.lock()?;
     Ok(file)
 }
@@ -336,12 +420,13 @@ fn create_private(directory: &Path) -> io::Result<()> {
 }
 
 /// Another process sees either the old file or the new one.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, text: &str, private: bool) -> io::Result<()> {
     // A link to a file elsewhere stays a link.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    if let Ok(old) = fs::metadata(&path) {
+    // It begins with 0600.
+    if !private && let Ok(old) = fs::metadata(&path) {
         file.as_file().set_permissions(old.permissions())?;
     }
     file.write_all(text.as_bytes())?;

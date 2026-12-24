@@ -2,6 +2,8 @@
 //!
 //! A prompt says what to do. Sessions are kept in files of the working directory, so that another process can resume them.
 
+mod listen;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, Lines, StdinLock, Write, stdin, stdout};
 use std::path::PathBuf;
@@ -27,6 +29,9 @@ fn main() {
         std::fs::write("logged-in", "").unwrap();
         println!("You are logged in now");
         return;
+    }
+    if let Some(("--listen", rest)) = options.split_first().map(|(o, rest)| (o.as_str(), rest)) {
+        return listen::run(rest);
     }
     let mut agent = Agent {
         input: stdin().lock().lines(),
@@ -136,10 +141,11 @@ impl Agent {
                 } else {
                     json!([])
                 };
+                let keeps = json!({"_meta": {"skymote/keepsPrompts": self.has("--keeps-prompts")}});
                 respond(
                     request,
                     &json!({"protocolVersion": 2, "info": {"name": "scripted", "version": "1"},
-                    "capabilities": {"session": {}, "auth": {"status": {}}}, "authMethods": methods}),
+                    "capabilities": {"session": keeps, "auth": {"status": {}}}, "authMethods": methods}),
                 );
             }
             "auth/status" => {
@@ -211,6 +217,13 @@ impl Agent {
         let message = self.name("message");
         if text == "refuse" {
             return refuse(request, -32004, "Too busy");
+        }
+        if self.has("--keeps-prompts") {
+            let key = PathBuf::from(format!("{}.key", request["params"]["idempotencyKey"].as_str().unwrap()));
+            if let Ok(message) = std::fs::read_to_string(&key) {
+                return respond(request, &json!({"messageId": message}));
+            }
+            std::fs::write(key, &message).unwrap();
         }
         self.update(&json!({"sessionUpdate": "user_message", "messageId": message,
             "content": [{"type": "text", "text": text}]}));

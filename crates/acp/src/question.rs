@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use acp_cli_core::credentials::Secret;
 use acp_cli_core::model::{
     Answer, Choice, ChoiceKind, Field, FieldKind, FieldOption, FieldValue, Question, QuestionId, TextFormat,
 };
@@ -14,6 +15,7 @@ use crate::mapper::changes;
 const OPEN: &str = "open";
 const COPY: &str = "copy";
 pub const SKIP: &str = "skip";
+const TOKEN: &str = "token";
 
 pub fn permission(id: QuestionId, request: &schema::RequestPermissionRequest, cwd: &str) -> Question {
     let mut detail: Vec<String> = request.description.iter().cloned().collect();
@@ -304,6 +306,29 @@ pub fn login(
         fields: Vec::new(),
         link: None,
     }
+}
+
+/// Ask for the token of a remote server.
+pub fn token(id: QuestionId, server: &str, failure: Option<String>) -> Question {
+    let field = Field {
+        id: TOKEN.into(),
+        label: "Token".into(),
+        detail: None,
+        required: true,
+        kind: FieldKind::Text { default: String::new(), format: TextFormat::Secret },
+        other: None,
+    };
+    let title = format!("Log in to {server}");
+    Question { id, title, detail: failure, choices: Vec::new(), fields: vec![field], link: None }
+}
+
+/// `None` if there is none, or it cannot be one.
+pub fn typed_token(answer: Answer) -> Option<Secret> {
+    let Answer::Form(values) = answer else { return None };
+    values.into_iter().find_map(|(id, value)| match value {
+        FieldValue::Text(text) if id == TOKEN => Secret::new(&text).ok(),
+        _ => None,
+    })
 }
 
 /// The method that a choice of [`login`] stands for.

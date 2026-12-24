@@ -465,6 +465,30 @@ fn a_form_asks_one_thing_after_the_other() {
 }
 
 #[test]
+fn a_secret_is_not_shown() {
+    let mut b = Bench::new(70, 24);
+    let kind = FieldKind::Text { default: String::new(), format: TextFormat::Secret };
+    asks(&mut b, vec![field("token", true, kind)], None);
+    b.write("abc");
+    b.app.handle(Event::Paste("def\n".into()), b.now);
+    b.key(KeyCode::Enter, KeyModifiers::SHIFT);
+    assert!(b.sees("› ••••••") && !b.sees("•••••••") && !b.sees("abc") && !b.sees("def"));
+    b.press(KeyCode::Left);
+    b.write("ä");
+    assert!(answered(&b.press(KeyCode::Enter)).is_none() && b.sees("only ASCII"));
+    b.press(KeyCode::Backspace);
+    // Longer than the screen.
+    b.write(&"x".repeat(200));
+    assert!(!b.sees("xx"));
+    let effects = b.press(KeyCode::Enter);
+    let text = format!("abcde{}f", "x".repeat(200));
+    assert_eq!(answered(&effects), Some(&Answer::Form(vec![("token".into(), FieldValue::Text(text))])));
+    // Nothing brings it back.
+    b.press(KeyCode::Up);
+    assert!(!b.sees("abc"));
+}
+
+#[test]
 fn a_form_can_be_left_empty_declined_or_stopped() {
     let mut b = Bench::new(70, 24);
     let one = || field("color", false, FieldKind::One { options: options(&["red"]), default: None });

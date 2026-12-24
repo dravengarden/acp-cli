@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use acp_cli_core::credentials::Secret;
 use acp_cli_core::model::{Answer, ChoiceKind, Field, FieldKind, FieldValue, Question, QuestionId, TextFormat};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -98,7 +99,7 @@ impl Card {
         (self.scroll, self.selected, self.input, self.problem) = (0, 0, None, None);
         let (Some(field), Some(reply)) = (question.fields.get(self.at), self.replies.get(self.at)) else { return };
         match &field.kind {
-            FieldKind::Text { .. } => self.write(),
+            FieldKind::Text { format, .. } => self.write(*format == TextFormat::Secret),
             FieldKind::One { .. } | FieldKind::Many { .. } => {
                 let is_it = |e: &Entry| match &e.act {
                     Act::One(id) => reply.chosen.contains(id),
@@ -110,8 +111,8 @@ impl Card {
         }
     }
 
-    fn write(&mut self) {
-        let mut input = Composer::default();
+    fn write(&mut self, secret: bool) {
+        let mut input = if secret { Composer::secret() } else { Composer::default() };
         input.set(self.replies.get(self.at).and_then(|r| r.text.as_deref()).unwrap_or_default());
         self.input = Some(input);
     }
@@ -236,7 +237,7 @@ impl Card {
         let is_many = question.fields.get(self.at).is_some_and(|f| matches!(f.kind, FieldKind::Many { .. }));
         match act {
             Act::Choice(id) => return Some(Answer::Choice(id)),
-            Act::Write => self.write(),
+            Act::Write => self.write(false),
             Act::One(id) => {
                 self.replies[self.at] = Reply { chosen: vec![id], text: None };
                 return self.next(question);
@@ -498,6 +499,7 @@ fn problem(text: &str, format: TextFormat) -> Option<String> {
         TextFormat::Any { least, .. } if count < least => Some(format!("Write at least {least} characters")),
         TextFormat::Any { most: Some(most), .. } if count > most => Some(format!("Write at most {most} characters")),
         TextFormat::Any { .. } => None,
+        TextFormat::Secret => Secret::new(text).err(),
         TextFormat::Number => {
             (!text.parse::<f64>().is_ok_and(f64::is_finite)).then(|| "This has to be a number".to_owned())
         }

@@ -4,39 +4,53 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acp_cli_core::backend::{Backend, Connection, Port, channel};
+use acp_cli_core::credentials::Secret;
 use acp_cli_core::event::{Action, Envelope, Event, Request};
 use acp_cli_core::model::{
     Activity, Answer, Capabilities, Level, Link, QuestionId, SessionEntry, SessionId, SubmissionId,
 };
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::{ConnectionTo, InitializeOutcome, Responder, schema};
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, Error, JsonRpcRequest, LineDirection};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, ConnectTo, Error, JsonRpcRequest, LineDirection};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::mapper::{self, Mapper};
 use crate::question;
+use crate::remote::{Refusal, Remote};
 use crate::time::seconds;
 
 /// Messages of the agent that may wait. After that the agent has to wait.
 const QUEUE: usize = 256;
+/// How a server states that it knows the key of a prompt as long as it has the session, also while the prompt waits. The
+/// protocol demands that only for a prompt that is in the conversation.
+const KEEPS_PROMPTS: &str = "skymote/keepsPrompts";
 /// Sessions offered at most.
 const SESSIONS: usize = 500;
 
-/// An agent that runs as a program on this machine.
+/// An agent and what to do with it.
 #[derive(Debug, Clone)]
 pub struct Agent {
     /// What the user calls it.
     pub name: String,
-    /// The program and its arguments.
-    pub command: Vec<String>,
+    pub place: Place,
     /// The working directory of new sessions.
     pub cwd: PathBuf,
     pub start: Start,
     /// Write every line that is exchanged to this file. It then contains the whole conversation.
     pub log: Option<PathBuf>,
+}
+
+/// Where an agent is.
+#[derive(Debug, Clone)]
+pub enum Place {
+    /// It is a program on this machine, given with its arguments. Its work ends with the connection.
+    Program(Vec<String>),
+    /// It is behind an address, and goes on without us.
+    Remote(Remote),
 }
 
 /// What to do once the agent is there.
@@ -67,6 +81,24 @@ enum End {
     Again(Start),
     /// Wait for the user to decide.
     Failed(Link),
+    /// The connection broke, or could not be made this time.
+    Lost(String),
+    /// The server wants another token. The text says why, if the user does not know.
+    NeedsToken(Option<String>),
+}
+
+/// What one connection leaves for the next.
+#[derive(Default)]
+struct Course {
+    generation: u64,
+    /// The session to return to.
+    open: Option<SessionEntry>,
+    /// A token that the user has typed. It is stored once the server took it.
+    typed: Option<Secret>,
+    /// The connection was of use.
+    ready: bool,
+    /// Attempts since the last connection that lasted.
+    attempts: u32,
 }
 
 /// Everything the driver reacts to, in the order in which the agent sent it.
@@ -92,56 +124,144 @@ type Events = mpsc::Sender<Incoming>;
 impl Agent {
     async fn run(self, mut port: Port) {
         let mut start = self.start.clone();
-        let mut generation = 0;
+        let mut course = Course::default();
+        let mut connected = false;
         loop {
-            generation += 1;
-            // The session to return to when this connection breaks.
-            let mut open = None;
-            let end = self.connection(&mut port, generation, start.clone(), &mut open).await;
-            if let Some(entry) = open {
+            course.generation += 1;
+            course.ready = false;
+            let since = Instant::now();
+            let end = self.connection(&mut port, start.clone(), &mut course).await;
+            if let Some(entry) = course.open.take() {
                 start = Start::Resume(entry);
             }
-            match end {
+            if course.ready {
+                connected = true;
+                // A server that takes a connection only to drop it gets longer pauses, too.
+                if since.elapsed() > LAST_PAUSE {
+                    course.attempts = 0;
+                }
+            }
+            let next = match end {
                 End::Closed => return,
-                End::Again(next) => start = next,
-                End::Failed(link) => {
-                    let event = Event::Link { link };
-                    if port.events.send(Envelope { generation, session: None, event }).await.is_err() {
-                        return;
+                End::Again(next) => Some(Next::Other(next)),
+                // An address that never worked is more likely wrong than broken.
+                End::Lost(_) if connected => {
+                    course.attempts += 1;
+                    pause(&mut port, &course).await
+                }
+                End::Lost(reason) => stop(&mut port, course.generation, Link::Failed { reason }).await,
+                End::Failed(link) => stop(&mut port, course.generation, link).await,
+                End::NeedsToken(failure) => match self.ask_token(&mut port, course.generation, failure).await {
+                    Asking::Typed(token) => {
+                        course.typed = Some(token);
+                        Some(Next::Same)
                     }
-                    loop {
-                        match port.requests.recv().await {
-                            None => return,
-                            Some(Request { action: Action::Reconnect, .. }) => break,
-                            Some(Request { action: Action::Open { session }, .. }) => {
-                                start = session.map_or(Start::New, Start::Resume);
-                                break;
-                            }
-                            // There is nothing that could do the others.
-                            Some(_) => {}
-                        }
+                    Asking::Next(next) => Some(next),
+                    Asking::Closed => None,
+                },
+            };
+            match next {
+                None => return,
+                Some(Next::Same) => {}
+                Some(Next::Other(other)) => start = other,
+            }
+        }
+    }
+
+    /// Let the user type a token. The question belongs to no connection, because there is none without it.
+    async fn ask_token(&self, port: &mut Port, generation: u64, failure: Option<String>) -> Asking {
+        let id = QuestionId(format!("{generation}.token"));
+        let question = question::token(id.clone(), &self.name, failure);
+        for event in [Event::Link { link: Link::NeedsLogin }, Event::Asked { question }] {
+            if port.events.send(Envelope { generation, session: None, event }).await.is_err() {
+                return Asking::Closed;
+            }
+        }
+        let mut waits = true;
+        loop {
+            let Some(request) = port.requests.recv().await else { return Asking::Closed };
+            match request.action {
+                Action::Answer { question, answer } if question == id && waits => {
+                    waits = false;
+                    if let Some(token) = question::typed_token(answer) {
+                        return Asking::Typed(token);
+                    }
+                }
+                Action::Reconnect => return Asking::Next(Next::Same),
+                Action::Open { session } => {
+                    return Asking::Next(Next::Other(session.map_or(Start::New, Start::Resume)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn connection(&self, port: &mut Port, start: Start, course: &mut Course) -> End {
+        let link = match course.attempts {
+            0 => Link::Connecting,
+            attempt => Link::Reconnecting { attempt },
+        };
+        let connecting = Envelope { generation: course.generation, session: None, event: Event::Link { link } };
+        if port.events.send(connecting).await.is_err() {
+            return End::Closed;
+        }
+        let log = match self.log.as_deref().map(log).transpose() {
+            Ok(log) => log,
+            Err(reason) => return End::Failed(Link::Failed { reason }),
+        };
+        match &self.place {
+            Place::Program(command) => {
+                let Some((program, arguments)) = command.split_first() else {
+                    return failed("There is no command to start");
+                };
+                let mut agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
+                if let Some(log) = log {
+                    agent = agent.with_debug(log);
+                }
+                match self.talk(agent, port, start, course).await {
+                    (Some(end), _) => end,
+                    // The agent ended without being asked to.
+                    (None, None) => failed(&format!("{program} ended")),
+                    (None, Some(reason)) => failed(&format!("{program}: {reason}")),
+                }
+            }
+            Place::Remote(remote) => {
+                let opening = remote.open(&mut course.typed, log);
+                let opened = tokio::select! {
+                    opened = opening => opened,
+                    // The user does not have to wait for it.
+                    next = decision(port) => return match next {
+                        None => End::Closed,
+                        Some(Next::Same) => End::Again(start),
+                        Some(Next::Other(other)) => End::Again(other),
+                    },
+                };
+                let remote = match opened {
+                    Ok(opened) => opened,
+                    Err(Refusal::NeedsToken(failure)) => return End::NeedsToken(failure),
+                    Err(Refusal::Never(reason)) => return failed(&reason),
+                    Err(Refusal::Now(reason)) => return End::Lost(reason),
+                };
+                let why = remote.why.clone();
+                match self.talk(remote.transport, port, start, course).await {
+                    (Some(end), _) => end,
+                    (None, reason) => {
+                        let why = why.get().cloned().or(reason);
+                        End::Lost(why.unwrap_or_else(|| "The server closed the connection".into()))
                     }
                 }
             }
         }
     }
 
-    async fn connection(&self, port: &mut Port, generation: u64, start: Start, open: &mut Option<SessionEntry>) -> End {
-        let connecting = Envelope { generation, session: None, event: Event::Link { link: Link::Connecting } };
-        if port.events.send(connecting).await.is_err() {
-            return End::Closed;
-        }
-        let Some((program, arguments)) = self.command.split_first() else {
-            return End::Failed(Link::Failed { reason: "There is no command to start".into() });
-        };
-        let mut agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
-        if let Some(path) = &self.log {
-            match log(path) {
-                Ok(log) => agent = agent.with_debug(log),
-                Err(e) => return End::Failed(Link::Failed { reason: format!("{}: {e}", path.display()) }),
-            }
-        }
-
+    /// Speak the protocol until one side ends it. Without an [`End`] it was the other one, maybe for the reason returned.
+    async fn talk(
+        &self,
+        transport: impl ConnectTo<Client> + 'static,
+        port: &mut Port,
+        start: Start,
+        course: &mut Course,
+    ) -> (Option<End>, Option<String>) {
         let (events, incoming) = mpsc::channel(QUEUE);
         let sender = || events.clone();
         let (updates, permissions, forms, done, status, driver) =
@@ -186,16 +306,16 @@ impl Agent {
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
-            .connect_with(agent, async |agent: ConnectionTo<agent_client_protocol::Agent>| {
+            .connect_with(transport, async |agent: ConnectionTo<agent_client_protocol::Agent>| {
                 let driver = Driver {
                     config: self,
                     agent,
                     port,
-                    generation,
+                    generation: course.generation,
                     events: driver,
                     mapper: Mapper::default(),
                     start,
-                    open,
+                    course,
                     root: None,
                     phase: Phase::Preparing,
                     methods: Vec::new(),
@@ -208,13 +328,48 @@ impl Agent {
                 Ok(())
             })
             .await;
-        match (end, result) {
-            (Some(end), _) => end,
-            // The agent ended without being asked to.
-            (None, Ok(())) => End::Failed(Link::Failed { reason: format!("{program} ended") }),
-            (None, Err(e)) => End::Failed(Link::Failed { reason: format!("{program}: {}", explain(&e)) }),
+        (end, result.err().map(|e| explain(&e)))
+    }
+}
+
+/// What to do after a connection.
+enum Next {
+    Same,
+    Other(Start),
+}
+
+enum Asking {
+    Typed(Secret),
+    Next(Next),
+    Closed,
+}
+
+/// Wait for the user after a failure. `None` if there is no user any more.
+async fn stop(port: &mut Port, generation: u64, link: Link) -> Option<Next> {
+    let event = Event::Link { link };
+    port.events.send(Envelope { generation, session: None, event }).await.ok()?;
+    decision(port).await
+}
+
+/// What the user wants while there is no connection. There is nothing that could do anything else.
+async fn decision(port: &mut Port) -> Option<Next> {
+    loop {
+        match port.requests.recv().await?.action {
+            Action::Reconnect => return Some(Next::Same),
+            Action::Open { session } => return Some(Next::Other(session.map_or(Start::New, Start::Resume))),
+            _ => {}
         }
     }
+}
+
+/// Wait before the next attempt, each time longer, and not as long as others who lost the same server.
+async fn pause(port: &mut Port, course: &Course) -> Option<Next> {
+    let link = Link::Reconnecting { attempt: course.attempts };
+    let event = Event::Link { link };
+    port.events.send(Envelope { generation: course.generation, session: None, event }).await.ok()?;
+    let longest = FIRST_PAUSE.saturating_mul(1 << course.attempts.saturating_sub(1).min(10)).min(LAST_PAUSE);
+    let time = longest.mul_f64(0.5 + fastrand::f64() / 2.0);
+    tokio::time::timeout(time, decision(port)).await.unwrap_or(Some(Next::Same))
 }
 
 /// What the connection is about to do.
@@ -242,7 +397,7 @@ struct Driver<'a> {
     events: Events,
     mapper: Mapper,
     start: Start,
-    open: &'a mut Option<SessionEntry>,
+    course: &'a mut Course,
     root: Option<SessionId>,
     phase: Phase,
     methods: Vec<schema::AuthMethod>,
@@ -299,6 +454,7 @@ impl Driver<'_> {
     }
 
     async fn link(&mut self, link: Link) -> Step {
+        self.course.ready |= link == Link::Ready;
         self.tell(None, Event::Link { link }).await
     }
 
@@ -355,8 +511,24 @@ impl Driver<'_> {
             return Err(failed("The agent offers no sessions"));
         }
         self.methods = response.auth_methods;
-        self.methods.retain(|m| matches!(m, schema::AuthMethod::Agent(_) | schema::AuthMethod::Terminal(_)));
-        let capabilities = Capabilities { keeps_submissions: false, local: true, login: !self.methods.is_empty() };
+        let program = matches!(self.config.place, Place::Program(_));
+        self.methods.retain(|m| match m {
+            schema::AuthMethod::Agent(_) => true,
+            // It starts the program again, so there has to be one.
+            schema::AuthMethod::Terminal(_) => program,
+            _ => false,
+        });
+        let keeps_submissions = response
+            .capabilities
+            .session
+            .as_ref()
+            .and_then(|s| s.meta.as_ref()?.get(KEEPS_PROMPTS)?.as_bool())
+            .unwrap_or(false);
+        let (local, login) = match &self.config.place {
+            Place::Program(_) => (true, !self.methods.is_empty()),
+            Place::Remote(remote) => (false, !self.methods.is_empty() || remote.credentials.source().is_none()),
+        };
+        let capabilities = Capabilities { keeps_submissions, local, login };
         self.tell(None, Event::Hello { server: self.config.name.clone(), capabilities }).await?;
         if response.capabilities.auth.is_some_and(|a| a.status.is_some()) {
             self.call(schema::AuthStatusRequest::new(), Incoming::Status)
@@ -401,7 +573,7 @@ impl Driver<'_> {
         self.replayed = false;
         self.root = Some(id.clone());
         let opened = Event::Opened { title: entry.title.clone(), cwd: entry.cwd.clone(), parent: None };
-        *self.open = Some(entry);
+        self.course.open = Some(entry);
         self.tell(Some(id.clone()), opened).await?;
         self.tell(Some(id), Event::ReplayStarted).await?;
         self.call(request, Incoming::Resumed)
@@ -545,6 +717,9 @@ impl Driver<'_> {
 
     async fn ask_login(&mut self, failure: Option<&str>, skip: bool) -> Step {
         if self.methods.is_empty() {
+            if matches!(self.config.place, Place::Remote(_)) {
+                return Err(End::NeedsToken(failure.map(str::to_owned)));
+            }
             return Err(failed(
                 "The agent needs a login, but offers no way to do that here. Log in with its own program",
             ));
@@ -577,7 +752,8 @@ impl Driver<'_> {
                 self.call(schema::LoginAuthRequest::new(method.method_id), Incoming::LoggedIn)
             }
             Some(schema::AuthMethod::Terminal(method)) => {
-                let command = self.config.command.iter().cloned().chain(method.args).collect();
+                let Place::Program(command) = &self.config.place else { return Ok(()) };
+                let command = command.iter().cloned().chain(method.args).collect();
                 let environment = method.env.into_iter().map(|v| (v.name, v.value)).collect();
                 self.tell(None, Event::Run { command, environment }).await
             }
@@ -689,7 +865,7 @@ impl Driver<'_> {
             self.replayed = true;
         }
         for (session, event) in self.mapper.update(&id, n.update) {
-            if let (Event::Title { title }, Some(open)) = (&event, self.open.as_mut())
+            if let (Event::Title { title }, Some(open)) = (&event, self.course.open.as_mut())
                 && open.id == session
             {
                 open.title.clone_from(title);
@@ -735,10 +911,10 @@ impl Driver<'_> {
         let root = self.root.clone().filter(|_| self.phase == Phase::Open);
         match (request.action, root) {
             (Action::Prompt { submission, text }, Some(id)) => {
-                if self.open.is_none() {
+                if self.course.open.is_none() {
                     // From now on there is something to come back to.
                     let cwd = self.mapper.cwd(&id).to_owned();
-                    *self.open = Some(SessionEntry { id: id.clone(), title: None, cwd, updated: None });
+                    self.course.open = Some(SessionEntry { id: id.clone(), title: None, cwd, updated: None });
                 }
                 let key = schema::IdempotencyKey::new(submission.0.as_str()).ok();
                 let request = schema::PromptRequest::new(id.0.as_str(), vec![text.into()]).idempotency_key(key);
@@ -777,12 +953,12 @@ impl Driver<'_> {
                     return self.begin().await;
                 }
                 // Another connection, because closing a session would cancel work that others may watch.
-                *self.open = None;
+                self.course.open = None;
                 Err(End::Again(start))
             }
             (Action::Login, _) => self.ask_login(None, false).await,
             // The agent has to read the new login, which it may do only when it starts.
-            (Action::Ran { succeeded: true }, _) => Err(End::Again(match self.open.take() {
+            (Action::Ran { succeeded: true }, _) => Err(End::Again(match self.course.open.take() {
                 Some(entry) => Start::Resume(entry),
                 None => self.start.clone(),
             })),
@@ -810,6 +986,10 @@ impl Driver<'_> {
     }
 }
 
+/// How long to wait before the first repeated attempt, and at most.
+const FIRST_PAUSE: Duration = Duration::from_millis(500);
+const LAST_PAUSE: Duration = Duration::from_secs(30);
+
 fn failed(reason: &str) -> End {
     End::Failed(Link::Failed { reason: reason.to_owned() })
 }
@@ -829,14 +1009,15 @@ fn explain(error: &Error) -> String {
     }
 }
 
-type Log = Box<dyn Fn(&str, LineDirection) + Send + Sync>;
+pub(crate) type Log = Box<dyn Fn(&str, LineDirection) + Send + Sync>;
 
-fn log(path: &std::path::Path) -> std::io::Result<Log> {
+fn log(path: &std::path::Path) -> Result<Log, String> {
     let mut options = std::fs::File::options();
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = Arc::new(Mutex::new(options.open(path)?));
+    let file = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = Arc::new(Mutex::new(file));
     Ok(Box::new(move |line, direction| {
         let mark = match direction {
             LineDirection::Stdin => ">>",

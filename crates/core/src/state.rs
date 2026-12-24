@@ -363,11 +363,11 @@ impl Client {
         (!making).then(|| self.connection_request(Action::Open { session }))
     }
 
-    /// Try again after the connection failed for good.
+    /// Try again at once after the connection failed.
     #[must_use]
     pub fn reconnect(&self) -> Option<Request> {
-        let failed = matches!(self.link, Link::Failed { .. } | Link::NeedsLogin | Link::Incompatible { .. });
-        failed.then(|| self.connection_request(Action::Reconnect))
+        let is_there = matches!(self.link, Link::Connecting | Link::Ready);
+        (!is_there).then(|| self.connection_request(Action::Reconnect))
     }
 
     /// Ask the server how to log in. `None` if it offers no way.

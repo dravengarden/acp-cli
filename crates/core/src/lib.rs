@@ -6,6 +6,7 @@
 //! [`state::Client`]s.
 
 pub mod backend;
+pub mod credentials;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod event;

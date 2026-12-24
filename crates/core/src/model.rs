@@ -196,6 +196,8 @@ pub enum TextFormat {
         least: usize,
         most: Option<usize>,
     },
+    /// Any text, which must not be readable while it is written.
+    Secret,
     Number,
     Integer {
         least: Option<i64>,

@@ -941,8 +941,8 @@ impl App {
         }
     }
 
-    /// What is going on, between the transcript and the composer.
-    fn work(&self, width: u16, spinner: &'static str, now: Instant) -> Vec<Line<'static>> {
+    /// What is wrong with the connection.
+    fn connection(&self, width: u16, spinner: &'static str) -> Vec<Line<'static>> {
         let theme = &self.theme;
         let mut lines = Vec::new();
         let mut state = |mark: &'static str, style: Style, text: String, hint: &str| {
@@ -955,7 +955,12 @@ impl App {
         match self.client.link() {
             Link::Connecting => state(spinner, theme.accent, "Connecting".into(), ""),
             Link::Reconnecting { attempt } => {
-                state(spinner, theme.warning, format!("Connection lost. Trying again, attempt {attempt}"), "");
+                state(
+                    spinner,
+                    theme.warning,
+                    format!("Connection lost. Trying again, attempt {attempt}"),
+                    "  /reconnect to do so now",
+                );
             }
             Link::NeedsLogin => {
                 let hint = if self.card.is_none() { "  /reconnect to do so" } else { "" };
@@ -983,6 +988,20 @@ impl App {
             }
             Link::Ready => {}
         }
+        lines
+    }
+
+    /// What is going on, between the transcript and the composer.
+    fn work(&self, width: u16, spinner: &'static str, now: Instant) -> Vec<Line<'static>> {
+        let theme = &self.theme;
+        let mut lines = self.connection(width, spinner);
+        let mut state = |mark: &'static str, style: Style, text: String, hint: &str| {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{mark} "), style),
+                Span::raw(text),
+                Span::styled(hint.to_owned(), theme.dim),
+            ]));
+        };
         let Some(session) = self.client.session() else { return lines };
         let elapsed = self.working_since.map(|since| clock(now.saturating_duration_since(since))).unwrap_or_default();
         match &session.activity {

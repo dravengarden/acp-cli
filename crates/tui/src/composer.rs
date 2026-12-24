@@ -30,6 +30,8 @@ pub struct Composer {
     draft: String,
     /// A draft that was put away.
     stash: Option<String>,
+    /// The text is one line and must not be readable.
+    secret: bool,
 }
 
 impl Default for Composer {
@@ -37,11 +39,26 @@ impl Default for Composer {
         let mut editor = TextArea::new();
         editor.show_scrollbar = false;
         let (state, area) = (TextAreaState::default(), Rect::ZERO);
-        Self { editor, state, area, history: Vec::new(), browsing: None, draft: String::new(), stash: None }
+        Self {
+            editor,
+            state,
+            area,
+            history: Vec::new(),
+            browsing: None,
+            draft: String::new(),
+            stash: None,
+            secret: false,
+        }
     }
 }
 
 impl Composer {
+    /// For a text that must not be readable.
+    #[must_use]
+    pub fn secret() -> Self {
+        Self { secret: true, ..Self::default() }
+    }
+
     #[must_use]
     pub fn text(&self) -> &str {
         self.editor.text()
@@ -113,6 +130,9 @@ impl Composer {
         let text = acp_cli_core::text::clean(&text.replace("\r\n", "\n").replace('\r', "\n")).into_owned();
         self.browsing = None;
         self.editor.delete_selection();
+        if self.secret {
+            return self.editor.insert_str(&text.replace(char::is_whitespace, ""));
+        }
         let (lines, chars) = (text.lines().count(), text.chars().count());
         if lines <= PASTE.0 && chars <= PASTE.1 {
             return self.editor.insert_str(&text);
@@ -149,6 +169,9 @@ impl Composer {
     }
 
     pub fn newline(&mut self) {
+        if self.secret {
+            return;
+        }
         self.browsing = None;
         self.editor.insert_str_replacing_selection("\n");
     }
@@ -217,6 +240,9 @@ impl Composer {
     /// Rows it needs.
     #[must_use]
     pub fn height(&self, width: u16) -> u16 {
+        if self.secret {
+            return 1;
+        }
         self.editor.desired_height(width.saturating_sub(2)).max(1)
     }
 
@@ -225,6 +251,16 @@ impl Composer {
         self.editor.selection_style = theme.selection;
         self.area = Rect { x: area.x + 2.min(area.width), width: area.width.saturating_sub(2), ..area };
         buf.set_stringn(area.x, area.y, "›", 1, theme.accent.add_modifier(Modifier::BOLD));
+        if self.secret {
+            // Its length is no secret, and shows that a paste has arrived.
+            let width = usize::from(self.area.width.saturating_sub(1));
+            let (all, before) = (self.text().chars().count(), self.text()[..self.editor.cursor()].chars().count());
+            let first = before.saturating_sub(width);
+            let shown = "•".repeat((all - first).min(width));
+            let (x, _) = buf.set_stringn(self.area.x, area.y, shown, width, Style::new());
+            let at = u16::try_from(before - first).unwrap_or(x);
+            return Some((self.area.x + at, area.y));
+        }
         if self.is_empty() {
             buf.set_stringn(self.area.x, area.y, hint, usize::from(self.area.width), theme.dim);
         } else {
