@@ -58,3 +58,7 @@ session, and `?` shows the keys.
 | `crates/tui` | The terminal interface, embeddable in another program |
 | `crates/cli` | The `acp-cli` program |
 | `vendor` | Text area and Markdown renderer from Grok Build, see [its README](vendor/README.md) |
+
+## License
+
+[Apache 2.0](LICENSE). The code in `vendor` comes from Grok Build under the same license.
