@@ -3,6 +3,9 @@
 A terminal client for the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) v2. It remembers the ACP servers you
 have connected to, local or remote, and connects to the one you pick. It is a program and a library.
 
+Install it with `nix profile install github:dravengarden/acp-cli`, or take a binary for Linux or macOS from the
+[releases](https://github.com/dravengarden/acp-cli/releases).
+
 Status: stage 4. Agents that run as a program on this machine work, and servers behind a WebSocket. See
 [the design](docs/design.md).
 
@@ -14,6 +17,7 @@ acp-cli codex --resume               # choose an earlier session
 acp-cli servers test codex           # say what it offers, without creating anything
 acp-cli run -s codex "fix the tests"  # one prompt without the interface
 acp-cli --inline                     # stay in the usual screen, with the conversation in its scrollback
+acp-cli connect wss://example.com/acp --token-env TOKEN  # without saving anything, for programs that start this one
 acp-cli demo                         # a scripted agent that touches nothing
 ```
 

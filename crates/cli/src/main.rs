@@ -45,6 +45,25 @@ struct Open {
     inline: bool,
 }
 
+#[derive(Args)]
+struct Connect {
+    /// It starts with `wss://`, or with `ws://` on this machine
+    address: String,
+    /// What to call it
+    #[arg(long, default_value = "server")]
+    name: String,
+    /// The variable of the environment that has the token
+    #[arg(long, value_name = "VARIABLE")]
+    token_env: String,
+    /// Open an earlier session, or choose one if no ID is given
+    #[arg(long, value_name = "SESSION")]
+    #[expect(clippy::option_option, reason = "clap: the option may stand alone")]
+    resume: Option<Option<String>>,
+    /// Write everything that is exchanged with the server to a file, which then contains the whole conversation
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Dark,
@@ -58,6 +77,8 @@ enum Command {
         #[command(subcommand)]
         command: ServersCommand,
     },
+    /// Connect to an address without saving it, for programs that bring their own server
+    Connect(Connect),
     /// Look at the sessions of a server, and change them
     Sessions {
         #[command(subcommand)]
@@ -176,6 +197,7 @@ fn start(arguments: Arguments) -> io::Result<ExitCode> {
             console.close().await;
             result.map(drop)
         }),
+        Some(Command::Connect(to)) => runtime.block_on(connect(to, open.theme, open.inline)),
         Some(Command::Servers { command }) => servers(command, &runtime),
         Some(Command::Sessions { command }) => runtime.block_on(async {
             match command {
@@ -258,6 +280,34 @@ fn console(theme: Option<Mode>, inline: bool) -> io::Result<Console> {
     )
 }
 
+#[expect(clippy::option_option, reason = "clap: the option may stand alone")]
+fn beginning(resume: Option<Option<String>>) -> Start {
+    match resume {
+        None => Start::New,
+        Some(None) => Start::Choose,
+        Some(Some(id)) => Start::Find(SessionId(id)),
+    }
+}
+
+/// Nothing about this server is read from the user's files or written to them.
+async fn connect(to: Connect, theme: Option<Mode>, inline: bool) -> io::Result<()> {
+    let credentials = login::variable(&to.address, to.token_env)?;
+    let interface = Store::of_user()?.interface()?;
+    let settings = settings(&interface)?;
+    let agent = Agent {
+        name: to.name,
+        place: Place::Remote(Remote::new(to.address, credentials)),
+        // A directory of this machine means nothing there.
+        cwd: PathBuf::from("/"),
+        start: beginning(to.resume),
+        log: to.log,
+    };
+    let mut console = console(theme, inline || interface.inline)?;
+    let result = console.run(agent.connect(), settings).await;
+    console.close().await;
+    result.map(drop)
+}
+
 async fn interactive(open: Open) -> io::Result<()> {
     let store = Store::of_user()?;
     let catalog = store.load()?;
@@ -265,11 +315,7 @@ async fn interactive(open: Open) -> io::Result<()> {
         Some(name) => Some(find(&catalog, name)?.clone()),
         None => None,
     };
-    let mut start = match open.resume {
-        None => Start::New,
-        Some(None) => Start::Choose,
-        Some(Some(id)) => Start::Find(SessionId(id)),
-    };
+    let mut start = beginning(open.resume);
     let interface = store.interface()?;
     let settings = settings(&interface)?;
     let mut message = None;

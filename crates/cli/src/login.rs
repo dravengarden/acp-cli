@@ -76,6 +76,36 @@ impl Credentials for Login {
     }
 }
 
+/// A token that another program put into the environment. Nothing is stored.
+#[derive(Debug)]
+struct Variable {
+    name: String,
+    token: Secret,
+}
+
+/// The token in a variable, for this address.
+pub fn variable(address: &str, name: String) -> io::Result<Arc<dyn Credentials>> {
+    origin(address).map_err(io::Error::other)?;
+    let value = std::env::var(&name).map_err(|_| io::Error::other(format!("${name} should have the token")))?;
+    let token = Secret::new(&value).map_err(|e| io::Error::other(format!("${name}: {e}")))?;
+    Ok(Arc::new(Variable { name, token }))
+}
+
+impl Credentials for Variable {
+    fn token(&self, _: &str) -> Token {
+        let token = self.token.clone();
+        Box::pin(async { Ok(Some(token)) })
+    }
+
+    fn keep(&self, _: &str, _: &Secret) -> io::Result<()> {
+        Err(io::Error::other(format!("the token comes from ${}", self.name)))
+    }
+
+    fn source(&self) -> Option<String> {
+        Some(format!("${}", self.name))
+    }
+}
+
 /// The output of a command. What it says besides is not shown, because it could be the token as well.
 async fn run(command: &[String]) -> io::Result<Secret> {
     let failed = |what: String| io::Error::other(format!("`token_command` {what}"));

@@ -13,6 +13,7 @@ struct Server {
     child: Child,
     /// The files of the server.
     files: TempDir,
+    address: String,
 }
 
 impl Drop for Server {
@@ -33,8 +34,9 @@ fn server() -> (Server, TempDir) {
         .unwrap();
     let mut address = String::new();
     BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut address).unwrap();
-    assert_eq!(command(home.path(), &["servers", "add", "far", address.trim()]), (String::new(), true));
-    (Server { child, files }, home)
+    let address = address.trim().to_owned();
+    assert_eq!(command(home.path(), &["servers", "add", "far", &address]), (String::new(), true));
+    (Server { child, files, address }, home)
 }
 
 fn log_in(home: &Path, token: &str) -> (String, bool) {
@@ -111,4 +113,30 @@ fn a_script_gets_its_answer_through_a_lost_connection() {
         let (text, done) = command(home.path(), &["run", "-s", "far", prompt]);
         assert!(done && text.trim() == format!("You said **{prompt}**."), "{text}");
     }
+}
+
+#[test]
+fn a_program_can_bring_its_own_server_and_token() {
+    let (server, _) = server();
+    let home = tempfile::tempdir().unwrap();
+    let arguments = ["connect", &server.address, "--name", "Sky", "--token-env", "SKY_TOKEN"];
+    let mut t = Terminal::start_with(home.path(), &arguments, ("SKY_TOKEN", "good-token"));
+    t.sees("Ask the agent");
+    t.send("hello\r");
+    t.sees("You said hello.");
+    assert!(!t.printed(b"good-token"));
+    t.quit();
+    // Neither the server nor its token is saved.
+    assert_eq!(command(home.path(), &["servers", "list"]), (String::new(), true));
+    assert!(!home.path().join("state/acp-cli/credentials.json").exists());
+
+    let mut t = Terminal::start_with(home.path(), &arguments, ("SKY_TOKEN", "bad-token"));
+    t.sees("$SKY_TOKEN");
+    assert!(!t.printed(b"bad-token"));
+    let _ = t.child.kill();
+
+    let (text, done) = command(home.path(), &arguments);
+    assert!(!done && text.contains("$SKY_TOKEN should have the token"), "{text}");
+    let (text, done) = command(home.path(), &["connect", "ws://example.com/acp", "--token-env", "HOME"]);
+    assert!(!done && text.contains("not encrypted"), "{text}");
 }

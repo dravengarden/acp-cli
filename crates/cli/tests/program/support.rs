@@ -69,6 +69,15 @@ impl Terminal {
         Self::spawn(home, command, columns, rows)
     }
 
+    /// With one more variable in the environment.
+    pub fn start_with(home: &Path, arguments: &[&str], variable: (&str, &str)) -> Self {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_acp-cli"));
+        command.args(arguments);
+        command.args(["--theme", "dark"]);
+        command.env(variable.0, variable.1);
+        Self::spawn(home, command, 100, 30)
+    }
+
     /// Run a script of the shell, in which `$0` is the program.
     pub fn start_shell(script: &str, columns: u16, rows: u16) -> Self {
         let mut command = CommandBuilder::new("sh");
